@@ -39,7 +39,7 @@ mkdir -p "$SESSION"
 {
     # Defaults; the original setup control produced the same keys.
     # Auth/score URLs point at a closed local port: the dead EA service fails
-    # fast and the engine proceeds after its "Authorization Error" box.
+    # fast; host.exe answers the engine's "Authorization Error" box unseen.
     cat <<EOF
 WIDTH=640
 HEIGHT=480

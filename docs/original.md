@@ -19,8 +19,8 @@ Reverse-engineering notes from the 2001 NASCAR Web Racing InstallShield/Castanet
 - **Renderer:** 16-bit software rasterizer writing to a DirectDraw surface (320x240, 480x320, 640x480). Refuses to run unless the desktop is 16-bit.
 - **Statically linked:** IJG libjpeg (used for `.jpc`/`.jpm`) and MSVC 6 CRT.
 - **Startup sequence:** `ProcessInitSteps` -> `InitDefaultParam` -> `SetupRace` -> `InitRenderer` -> `SetTrackRecordTime`.
-- **Debug path (unverified):** strings reference `dbgparam.txt` ("Parameter Debug Session (IE)"), likely for loading launch params from disk instead of the host page.
-- **Registry keys (`HKCU\Software\EACom\Update\`):**
+- **Debug output:** the hidden launch parameter `XYZZY=1` makes the engine write `debug.txt` and `dbgparam.txt` to its working directory.
+- **Registry keys (`HKLM\Software\EACom\Update\`, hard-coded; HKCU is never read):**
   - `NascarHiQ\InstallDirectory` -> locates `data\`
   - `NascarHiQ\LapTimes` -> persisted lap records
   - `GTShare\InstallDirectory` -> loads `authauth.dll` and `HighScore.dll` (aborts if missing)

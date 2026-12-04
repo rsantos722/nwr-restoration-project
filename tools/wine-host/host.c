@@ -406,34 +406,106 @@ static HRESULT STDMETHODCALLTYPE pb_Write(IPropertyBag *iface, LPCOLESTR name, V
 }
 
 /* ------------------------------------------------------------------ */
+/* Import hooks                                                        */
+/* ------------------------------------------------------------------ */
+/* After loading the control we point a few of its import-table slots at the
+   functions below. The DLL file and its code are untouched.
+
+   The engine hard-codes HKLM\Software\EACom\... (install paths, lap records),
+   which needs admin to write. Those keys are opened under HKCU instead, falling
+   back to HKLM when the HKCU key does not exist (older setups, Wine prefixes). */
+static LONG (WINAPI *real_RegOpenKeyExA)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
+static LONG (WINAPI *real_RegCreateKeyExA)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, REGSAM,
+                                           LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
+static int (WINAPI *real_MessageBoxA)(HWND, LPCSTR, LPCSTR, UINT);
+
+static BOOL is_eacom_key(HKEY root, LPCSTR sub)
+{
+    return root == HKEY_LOCAL_MACHINE && sub && _strnicmp(sub, "Software\\EACom", 14) == 0
+        && (sub[14] == 0 || sub[14] == '\\');
+}
+
+static LONG WINAPI hook_RegOpenKeyExA(HKEY root, LPCSTR sub, DWORD opts, REGSAM sam, PHKEY out)
+{
+    LONG r;
+    if (!is_eacom_key(root, sub)) return real_RegOpenKeyExA(root, sub, opts, sam, out);
+    r = real_RegOpenKeyExA(HKEY_CURRENT_USER, sub, opts, sam, out);
+    LOG("registry: open HKCU\\%s -> %ld\n", sub, r);
+    if (r == ERROR_FILE_NOT_FOUND) {
+        r = real_RegOpenKeyExA(HKEY_LOCAL_MACHINE, sub, opts, sam, out);
+        LOG("registry: open HKLM\\%s -> %ld\n", sub, r);
+    }
+    return r;
+}
+
+static LONG WINAPI hook_RegCreateKeyExA(HKEY root, LPCSTR sub, DWORD res, LPSTR cls, DWORD opts,
+                                        REGSAM sam, LPSECURITY_ATTRIBUTES sa, PHKEY out, LPDWORD disp)
+{
+    LONG r;
+    if (!is_eacom_key(root, sub)) return real_RegCreateKeyExA(root, sub, res, cls, opts, sam, sa, out, disp);
+    r = real_RegCreateKeyExA(HKEY_CURRENT_USER, sub, res, cls, opts, sam, sa, out, disp);
+    LOG("registry: create HKCU\\%s -> %ld\n", sub, r);
+    return r;
+}
+
+/* With the EA auth service gone, the engine shows an "Authorization Error ...
+   but program will proceed." box before every race. Answer it without
+   showing it; every other message box reaches the player. */
+static int WINAPI hook_MessageBoxA(HWND hwnd, LPCSTR text, LPCSTR caption, UINT type)
+{
+    if (caption && strcmp(caption, "Authorization Error") == 0) {
+        LOG("suppressed message box: %s\n", caption);
+        return IDOK;
+    }
+    return real_MessageBoxA(hwnd, text, caption, type);
+}
+
+static void hook_import(HMODULE mod, const char *dll, const char *func, void *hook)
+{
+    BYTE *base = (BYTE *)mod;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+    int hooked = 0;
+    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir->VirtualAddress);
+         dir->VirtualAddress && imp->Name; imp++) {
+        IMAGE_THUNK_DATA *names, *iat;
+        if (_stricmp((const char *)(base + imp->Name), dll) != 0 || !imp->OriginalFirstThunk) continue;
+        names = (IMAGE_THUNK_DATA *)(base + imp->OriginalFirstThunk);
+        iat = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
+        for (; names->u1.AddressOfData; names++, iat++) {
+            DWORD old;
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+            if (strcmp((const char *)((IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData))->Name, func) != 0)
+                continue;
+            if (!VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), PAGE_READWRITE, &old)) continue;
+            iat->u1.Function = (ULONG_PTR)hook;
+            VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), old, &old);
+            hooked++;
+        }
+    }
+    LOG("hook %s!%s: %d slot(s)\n", dll, func, hooked);
+}
+
+static void install_hooks(HMODULE mod)
+{
+    HMODULE advapi = GetModuleHandleA("advapi32.dll"), user = GetModuleHandleA("user32.dll");
+    real_RegOpenKeyExA = (void *)GetProcAddress(advapi, "RegOpenKeyExA");
+    real_RegCreateKeyExA = (void *)GetProcAddress(advapi, "RegCreateKeyExA");
+    real_MessageBoxA = (void *)GetProcAddress(user, "MessageBoxA");
+    hook_import(mod, "ADVAPI32.dll", "RegOpenKeyExA", hook_RegOpenKeyExA);
+    hook_import(mod, "ADVAPI32.dll", "RegCreateKeyExA", hook_RegCreateKeyExA);
+    hook_import(mod, "USER32.dll", "MessageBoxA", hook_MessageBoxA);
+}
+
+/* ------------------------------------------------------------------ */
 /* Window and message loop                                             */
 /* ------------------------------------------------------------------ */
 static const char *kClassName = "NWR_Wine_Host_Class";
 
-/* With the EA auth service gone, the original control shows an
-   "Authorization Error ... but program will proceed." box before every race.
-   Click its OK so the race starts; leave every other dialog to the player. */
-static BOOL CALLBACK auth_dialog_proc(HWND hwnd, LPARAM lp)
-{
-    DWORD pid = 0;
-    char cls[16], title[64];
-    (void)lp;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != GetCurrentProcessId()) return TRUE;
-    if (!GetClassNameA(hwnd, cls, sizeof(cls)) || strcmp(cls, "#32770") != 0) return TRUE;
-    if (!GetWindowTextA(hwnd, title, sizeof(title)) || strcmp(title, "Authorization Error") != 0) return TRUE;
-    PostMessageA(hwnd, WM_COMMAND, IDOK, 0);
-    return TRUE;
-}
-
-static void dismiss_auth_dialog(void) { EnumWindows(auth_dialog_proc, 0); }
-
 static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
-    case WM_TIMER:
-        dismiss_auth_dialog();
-        return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);
         return 0;
@@ -514,14 +586,19 @@ int main(int argc, char **argv)
         LOG("host: RegisterClassExA failed %lu\n", (unsigned long)GetLastError());
         return 1;
     }
-    host.hwnd = CreateWindowExA(0, kClassName, title,
-                                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                                CW_USEDEFAULT, CW_USEDEFAULT, width, height,
-                                NULL, NULL, host.hinst, NULL);
+    {
+        /* WIDTH/HEIGHT are the engine's render size: make that the client area. */
+        RECT wr = {0, 0, width, height};
+        AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+        host.hwnd = CreateWindowExA(0, kClassName, title,
+                                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                    CW_USEDEFAULT, CW_USEDEFAULT,
+                                    wr.right - wr.left, wr.bottom - wr.top,
+                                    NULL, NULL, host.hinst, NULL);
+    }
     if (!host.hwnd) { LOG("host: CreateWindowExA failed %lu\n", (unsigned long)GetLastError()); return 1; }
     ShowWindow(host.hwnd, SW_SHOW);
     UpdateWindow(host.hwnd);
-    SetTimer(host.hwnd, 1, 1000, NULL);
 
     hr = OleInitialize(NULL);
     LOG("OleInitialize: %08lX\n", (unsigned long)hr);
@@ -530,6 +607,7 @@ int main(int argc, char **argv)
     mod = LoadLibraryA(dll_path);
     LOG("LoadLibraryA(%s): %p (err %lu)\n", dll_path, (void *)mod, (unsigned long)GetLastError());
     if (!mod) return 1;
+    install_hooks(mod);
     get_class_object = (void *)GetProcAddress(mod, "DllGetClassObject");
     if (!get_class_object) { LOG("host: no DllGetClassObject\n"); return 1; }
 
