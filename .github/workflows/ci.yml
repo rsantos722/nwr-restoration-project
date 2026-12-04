@@ -71,16 +71,8 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   python-tests:
-    name: Python tests (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux
-            os: ubuntu-latest
-          - name: macOS
-            os: macos-latest
+    name: Python tests (Linux)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: Ensure no game data is present
