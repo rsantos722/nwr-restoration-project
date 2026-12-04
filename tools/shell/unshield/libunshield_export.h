@@ -1,0 +1,6 @@
+#ifndef LIBUNSHIELD_EXPORT_H
+#define LIBUNSHIELD_EXPORT_H
+
+#define UNSHIELD_API
+
+#endif

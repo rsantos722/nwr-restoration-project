@@ -1,10 +1,10 @@
 /*
- * shell.c -- native launcher and LAN lobby for NASCAR Web Racing.
+ * shell.c -- NWR 2000 Restoration launcher and multiplayer lobby.
  *
- * Runs races via build-wine-host/host.exe (unmodified engine, 2 players max).
- * Settings persist in out/shell/shell.ini.
+ * Runs races via host.exe (unmodified eanascrx.dll, 2 players max).
+ * Auto-detects portable layout (host.exe next to shell.exe) vs repo layout.
  *
- *   shell.exe [--root <repo root>]
+ *   shell.exe [--root <repo root>] [--debug]
  *
  * LAN protocol (ours, not the original's):
  *   UDP 28100  beacons (1/s): NWRLOBBY1 \t id \t tcpport \t room \t track \t laps \t players \t max \t racing
@@ -16,8 +16,10 @@
 #define _WIN32_IE 0x0600
 #define _WIN32_WINNT 0x0501
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <stdarg.h>
@@ -26,10 +28,13 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "extract.h"
+
 #define WM_APP_RACE_DONE (WM_APP + 1)
 #define WM_APP_UDP       (WM_APP + 2)
 #define WM_APP_LISTEN    (WM_APP + 3)
 #define WM_APP_PEER      (WM_APP + 4)
+#define WM_APP_UPNP      (WM_APP + 5)
 #define TIMER_TICK 1
 #define TIMER_JOIN 2
 
@@ -38,6 +43,7 @@
 #define LOBBY_PORT 28100
 #define ROOM_PORT 28101
 #define ROOM_PORT_TRIES 10
+#define RACE_PORT 10000
 #define BEACON "NWRLOBBY1"
 #define PROTO "NWR1"
 #define GAME_TTL_MS 4000
@@ -46,7 +52,7 @@
 
 enum {
     ID_NAME = 100,
-    ID_TRACK, ID_LAPS, ID_LAPS_SPIN, ID_FIELD, ID_QUALIFY, ID_LEADERBOARD,
+    ID_TRACK, ID_LAPS, ID_LAPS_SPIN, ID_FIELD, ID_QUALIFY,
     ID_DRIVER, ID_DAMAGE, ID_DRAWDIST, ID_SCREEN, ID_INPUT,
     ID_STATUS,
     /* lobby view */
@@ -102,8 +108,10 @@ typedef struct Game {
 static HINSTANCE g_inst;
 static HWND g_main;
 static HFONT g_font;
-static WCHAR g_root[MAX_PATH], g_ini[MAX_PATH];
+static WCHAR g_host_exe[MAX_PATH], g_unpacked[MAX_PATH], g_data_dir[MAX_PATH], g_ini[MAX_PATH];
+static BOOL g_debug;
 static WCHAR g_drivers[MAX_DRIVERS][64];
+static int g_driver_order[MAX_DRIVERS];
 static int g_driver_count;
 static BOOL g_ui_ready, g_racing;
 
@@ -120,9 +128,9 @@ static int g_game_count;
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
 /* ------------------------------------------------------------------ */
-static void path_join(WCHAR *out, const WCHAR *rel)
+static void join_path(WCHAR *out, const WCHAR *base, const WCHAR *rel)
 {
-    _snwprintf(out, MAX_PATH, L"%ls\\%ls", g_root, rel);
+    _snwprintf(out, MAX_PATH, L"%ls\\%ls", base, rel);
     out[MAX_PATH - 1] = 0;
 }
 
@@ -150,23 +158,90 @@ static int combo_sel(int id) { return (int)SendDlgItemMessageW(g_main, id, CB_GE
 static int checked(int id) { return IsDlgButtonChecked(g_main, id) == BST_CHECKED; }
 static void set_status(const WCHAR *text) { SetDlgItemTextW(g_main, ID_STATUS, text); }
 
-static void find_root(void)
+static void find_paths(void)
 {
-    int argc, i;
+    int argc = 0, i, explicit_root = 0;
+    WCHAR root[MAX_PATH], exe_dir[MAX_PATH], *slash;
     WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    for (i = 1; argv && i + 1 < argc; i++) {
-        if (wcscmp(argv[i], L"--root") == 0) {
-            GetFullPathNameW(argv[i + 1], MAX_PATH, g_root, NULL);
-            LocalFree(argv);
-            return;
+    root[0] = 0;
+    for (i = 1; argv && i < argc; i++) {
+        if (wcscmp(argv[i], L"--root") == 0 && i + 1 < argc) {
+            GetFullPathNameW(argv[++i], MAX_PATH, root, NULL);
+            explicit_root = 1;
+        } else if (wcscmp(argv[i], L"--debug") == 0) {
+            g_debug = TRUE;
         }
     }
     if (argv) LocalFree(argv);
-    /* Default: the exe lives in <root>\build-shell\. */
-    GetModuleFileNameW(NULL, g_root, MAX_PATH);
-    for (i = 0; i < 2; i++) {
-        WCHAR *slash = wcsrchr(g_root, L'\\');
+
+    GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
+    slash = wcsrchr(exe_dir, L'\\');
+    if (slash) *slash = 0;
+
+    if (!explicit_root) {
+        WCHAR sibling_host[MAX_PATH];
+        join_path(sibling_host, exe_dir, L"host.exe");
+        if (GetFileAttributesW(sibling_host) != INVALID_FILE_ATTRIBUTES) {
+            /* Portable layout: shell.exe and host.exe live in the same folder. */
+            lstrcpynW(g_host_exe, sibling_host, MAX_PATH);
+            join_path(g_unpacked, exe_dir, L"unpacked");
+            lstrcpynW(g_data_dir, exe_dir, MAX_PATH);
+            join_path(g_ini, g_data_dir, L"shell.ini");
+            return;
+        }
+        /* Repo layout: <root>\build-shell\shell.exe. */
+        lstrcpynW(root, exe_dir, MAX_PATH);
+        slash = wcsrchr(root, L'\\');
         if (slash) *slash = 0;
+    }
+
+    join_path(g_host_exe, root, L"build-wine-host\\host.exe");
+    join_path(g_unpacked, root, L"unpacked");
+    join_path(g_data_dir, root, L"out\\shell");
+    join_path(g_ini, g_data_dir, L"shell.ini");
+}
+
+static BOOL game_files_present(void)
+{
+    WCHAR dll[MAX_PATH], drv[MAX_PATH];
+    join_path(dll, g_unpacked, L"Registered_NASCAR\\NASCARHiQ\\eanascrx.dll");
+    join_path(drv, g_unpacked, L"NASCAR\\NASCARHiQ\\data\\drivers.txt");
+    return GetFileAttributesW(dll) != INVALID_FILE_ATTRIBUTES &&
+           GetFileAttributesW(drv) != INVALID_FILE_ATTRIBUTES;
+}
+
+static BOOL ensure_game_files(void)
+{
+    if (game_files_present()) return TRUE;
+    for (;;) {
+        OPENFILENAMEW ofn;
+        WCHAR file[MAX_PATH] = L"", err[256] = L"";
+        HCURSOR prev;
+        int ok;
+        if (MessageBoxW(NULL,
+                L"Game files were not found.\n\n"
+                L"Select your EA Sports Online Demo Disc image (.bin, .cue, or .iso) "
+                L"or data1.cab from a mounted disc to extract NASCAR Web Racing.\n\n"
+                L"This only needs to be done once.",
+                L"NWR 2000 Restoration - First-Time Setup",
+                MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+            return FALSE;
+
+        memset(&ofn, 0, sizeof(ofn));
+        ofn.lStructSize = sizeof(ofn);
+        ofn.lpstrFilter = L"Disc Images & Cabinets (*.bin;*.cue;*.iso;*.cab)\0*.bin;*.cue;*.iso;*.cab\0All Files (*.*)\0*.*\0";
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrTitle = L"Select EA Sports Online Demo Disc (.bin/.cue/.iso or data1.cab)";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        if (!GetOpenFileNameW(&ofn)) return FALSE;
+
+        prev = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+        ok = extract_nwr_disc(file, g_unpacked, err, 256);
+        SetCursor(prev);
+        if (ok) return TRUE;
+        MessageBoxW(NULL, err[0] ? err : L"Could not extract game files.",
+                    L"NWR 2000 Restoration - Extraction Failed", MB_OK | MB_ICONERROR);
     }
 }
 
@@ -183,22 +258,48 @@ static void ini_put_int(const WCHAR *key, int v)
 }
 
 /* Reads "Name" "Number" ... lines from data/drivers.txt; DRIVERID is the
-   0-based line index. */
+   0-based line index, while g_driver_order sorts the combo box by car number. */
 static void load_drivers(void)
 {
     WCHAR path[MAX_PATH];
     char line[512];
+    int nums[MAX_DRIVERS], i, j;
     FILE *f;
-    path_join(path, L"unpacked\\NASCAR\\NASCARHiQ\\data\\drivers.txt");
+    join_path(path, g_unpacked, L"NASCAR\\NASCARHiQ\\data\\drivers.txt");
     f = _wfopen(path, L"r");
     if (!f) return;
     while (g_driver_count < MAX_DRIVERS && fgets(line, sizeof(line), f)) {
         char name[48] = "", number[8] = "";
+        int num;
         if (line[0] == ';' || sscanf(line, " \"%47[^\"]\" \"%7[^\"]\"", name, number) < 1) continue;
-        _snwprintf(g_drivers[g_driver_count], 64, L"%hs (#%hs)", name, number);
+        num = atoi(number);
+        nums[g_driver_count] = num;
+        g_driver_order[g_driver_count] = g_driver_count;
+        _snwprintf(g_drivers[g_driver_count], 64, L"#%d %hs", num, name);
         g_driver_count++;
     }
     fclose(f);
+    for (i = 1; i < g_driver_count; i++) {
+        int id = g_driver_order[i];
+        for (j = i - 1; j >= 0 && nums[g_driver_order[j]] > nums[id]; j--)
+            g_driver_order[j + 1] = g_driver_order[j];
+        g_driver_order[j + 1] = id;
+    }
+}
+
+static int driver_combo_index(int id)
+{
+    int i;
+    for (i = 0; i < g_driver_count; i++)
+        if (g_driver_order[i] == id) return i;
+    return 0;
+}
+
+static int selected_driver_id(void)
+{
+    int sel = combo_sel(ID_DRIVER);
+    if (sel < 0 || sel >= g_driver_count) return 0;
+    return g_driver_order[sel];
 }
 
 /* ------------------------------------------------------------------ */
@@ -221,8 +322,8 @@ static HIMAGELIST load_icons(void)
         WCHAR rel[MAX_PATH], path[MAX_PATH];
         HBITMAP hb = NULL;
         void *bmp;
-        _snwprintf(rel, MAX_PATH, L"unpacked\\NASCAR\\NASCARHiQ\\mmskin\\%ls.png", kIconFiles[i]);
-        path_join(path, rel);
+        _snwprintf(rel, MAX_PATH, L"NASCAR\\NASCARHiQ\\mmskin\\%ls.png", kIconFiles[i]);
+        join_path(path, g_unpacked, rel);
         if (gdip && GdipCreateBitmapFromFile(path, &bmp) == 0) {
             GdipCreateHBITMAPFromBitmap(bmp, &hb, 0xFFFFFFFF);
             GdipDisposeImage(bmp);
@@ -307,19 +408,18 @@ static void lv_set(HWND lv, int row, int col, const WCHAR *text)
     SendMessageW(lv, LVM_SETITEMTEXTW, row, (LPARAM)&it);
 }
 
-static void set_race_controls(int track, int laps, int field, int qualify, int leaderboard)
+static void set_race_controls(int track, int laps, int field, int qualify)
 {
     SendDlgItemMessageW(g_main, ID_TRACK, CB_SETCURSEL, clampi(track, 0, COUNT(kTracks) - 1), 0);
     SendDlgItemMessageW(g_main, ID_LAPS_SPIN, UDM_SETPOS32, 0, clampi(laps, 1, 200));
     SendDlgItemMessageW(g_main, ID_FIELD, CB_SETCURSEL, clampi(field, 1, 16) - 1, 0);
     CheckDlgButton(g_main, ID_QUALIFY, qualify ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(g_main, ID_LEADERBOARD, leaderboard ? BST_CHECKED : BST_UNCHECKED);
 }
 
 static void load_race_settings(void)
 {
     set_race_controls(ini_int(L"track", 0), ini_int(L"laps", 3), ini_int(L"field", 4),
-                      ini_int(L"qualify", 0), ini_int(L"leaderboard", 0));
+                      ini_int(L"qualify", 0));
 }
 
 static void create_controls(HIMAGELIST icons)
@@ -335,13 +435,13 @@ static void create_controls(HIMAGELIST icons)
     const int rx = 416, rw = 440;
 
     /* ---- left: you and your settings ---- */
-    add_label(L"Driver name:", 14);
-    GetPrivateProfileStringW(L"shell", L"name", L"Player", buf, 32, g_ini);
+    add_label(L"Player name:", 14);
+    GetPrivateProfileStringW(L"shell", L"name", L"Ace Moneymaker", buf, 32, g_ini);
     add(WC_EDITW, buf, ES_AUTOHSCROLL | WS_TABSTOP, 144, 14, 240, 22, ID_NAME);
     SendDlgItemMessageW(g_main, ID_NAME, EM_LIMITTEXT, 31, 0);
 
     y = 46;
-    add(WC_BUTTONW, L"Race settings", BS_GROUPBOX, 8, y, 392, 166, -1);
+    add(WC_BUTTONW, L"Race settings", BS_GROUPBOX, 8, y, 392, 144, -1);
     add_combo(L"Track:", y + 22, ID_TRACK, kTracks, COUNT(kTracks), 0);
     add_label(L"Number of laps:", y + 52);
     add(WC_EDITW, L"3", ES_NUMBER | WS_TABSTOP, 144, y + 52, 60, 22, ID_LAPS);
@@ -356,21 +456,20 @@ static void create_controls(HIMAGELIST icons)
         fields[i].label = field_labels[i];
         fields[i].value = NULL;
     }
-    add_combo(L"Field size (cars):", y + 82, ID_FIELD, fields, 16, 0);
-    add(WC_BUTTONW, L"Qualifying lap", BS_AUTOCHECKBOX | WS_TABSTOP, 144, y + 112, 240, 20, ID_QUALIFY);
-    add(WC_BUTTONW, L"Leaderboard race", BS_AUTOCHECKBOX | WS_TABSTOP, 144, y + 134, 240, 20, ID_LEADERBOARD);
+    add_combo(L"Field size:", y + 82, ID_FIELD, fields, 16, 0);
+    add(WC_BUTTONW, L"Qualifying", BS_AUTOCHECKBOX | WS_TABSTOP, 144, y + 112, 240, 20, ID_QUALIFY);
     load_race_settings();
 
-    y = 222;
+    y = 200;
     add(WC_BUTTONW, L"Player settings", BS_GROUPBOX, 8, y, 392, 172, -1);
-    for (i = 0; i < g_driver_count; i++) { drivers[i].label = g_drivers[i]; drivers[i].value = NULL; }
-    add_combo(L"Driver:", y + 22, ID_DRIVER, drivers, g_driver_count, ini_int(L"driver", 0));
+    for (i = 0; i < g_driver_count; i++) { drivers[i].label = g_drivers[g_driver_order[i]]; drivers[i].value = NULL; }
+    add_combo(L"Driver:", y + 22, ID_DRIVER, drivers, g_driver_count, driver_combo_index(ini_int(L"driver", 0)));
     add_combo(L"Damage:", y + 52, ID_DAMAGE, kDamage, COUNT(kDamage), ini_int(L"damage", 1));
     add_combo(L"Draw distance:", y + 82, ID_DRAWDIST, kDrawDist, COUNT(kDrawDist), ini_int(L"drawdist", 1));
     add_combo(L"Screen size:", y + 112, ID_SCREEN, kScreen, COUNT(kScreen), ini_int(L"screen", 2));
     add_combo(L"Control:", y + 142, ID_INPUT, kInput, COUNT(kInput), ini_int(L"input", 0));
 
-    add(WC_STATICW, L"", SS_LEFT, 16, 410, 384, 90, ID_STATUS);
+    add(WC_STATICW, L"", SS_LEFT, 16, 388, 384, 112, ID_STATUS);
 
     /* ---- right: lobby ---- */
     add(WC_STATICW, L"Games on your network:", SS_LEFT, rx, 17, rw, 20, ID_LOBBYLABEL);
@@ -378,9 +477,10 @@ static void create_controls(HIMAGELIST icons)
     add(WC_BUTTONW, L"Host a game", BS_PUSHBUTTON | WS_TABSTOP, rx, 424, 140, 28, ID_HOSTGAME);
     add(WC_BUTTONW, L"Join selected", BS_PUSHBUTTON | WS_TABSTOP, rx + 150, 424, 140, 28, ID_JOINGAME);
     add(WC_BUTTONW, L"Single race (vs AI)", BS_PUSHBUTTON | WS_TABSTOP, rx + 300, 424, 140, 28, ID_SINGLE);
-    add(WC_STATICW, L"Join by address:", SS_LEFT, rx, 467, 100, 20, ID_IPLABEL);
+    add(WC_STATICW, L"IP or hostname:", SS_LEFT, rx, 467, 100, 20, ID_IPLABEL);
     GetPrivateProfileStringW(L"shell", L"hostip", L"", buf, 64, g_ini);
     add(WC_EDITW, buf, ES_AUTOHSCROLL | WS_TABSTOP, rx + 104, 464, 186, 24, ID_HOSTIP);
+    SendDlgItemMessageW(g_main, ID_HOSTIP, EM_SETCUEBANNER, FALSE, (LPARAM)L"LAN, VPN, or public IP");
     add(WC_BUTTONW, L"Join", BS_PUSHBUTTON | WS_TABSTOP, rx + 300, 462, 140, 28, ID_JOINIP);
 
     /* ---- right: game room (hidden until you host or join) ---- */
@@ -416,9 +516,8 @@ static void save_settings(void)
         ini_put_int(L"laps", (int)GetDlgItemInt(g_main, ID_LAPS, NULL, FALSE));
         ini_put_int(L"field", combo_sel(ID_FIELD) + 1);
         ini_put_int(L"qualify", checked(ID_QUALIFY));
-        ini_put_int(L"leaderboard", checked(ID_LEADERBOARD));
     }
-    ini_put_int(L"driver", combo_sel(ID_DRIVER));
+    ini_put_int(L"driver", selected_driver_id());
     ini_put_int(L"damage", combo_sel(ID_DAMAGE));
     ini_put_int(L"drawdist", combo_sel(ID_DRAWDIST));
     ini_put_int(L"screen", combo_sel(ID_SCREEN));
@@ -444,9 +543,9 @@ static BOOL prepare_registry(const WCHAR *host_exe)
 {
     WCHAR path[MAX_PATH];
     BOOL ok = TRUE;
-    path_join(path, L"unpacked\\NASCAR\\NASCARHiQ");
+    join_path(path, g_unpacked, L"NASCAR\\NASCARHiQ");
     ok &= reg_set(HKEY_CURRENT_USER, L"Software\\EACom\\Update\\NascarHiQ", L"InstallDirectory", path);
-    path_join(path, L"unpacked\\GTShare\\GTShare");
+    join_path(path, g_unpacked, L"GTShare\\GTShare");
     ok &= reg_set(HKEY_CURRENT_USER, L"Software\\EACom\\Update\\GTShare", L"InstallDirectory", path);
     ok &= reg_set(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers",
                   host_exe, L"~ 16BITCOLOR");
@@ -458,7 +557,6 @@ static BOOL write_params(const WCHAR *path, int mode, const char *hostip)
     WCHAR wname[32];
     char name[64];
     int laps = clampi((int)GetDlgItemInt(g_main, ID_LAPS, NULL, FALSE), 1, 200);
-    int leaderboard = checked(ID_LEADERBOARD);
     FILE *f;
 
     GetDlgItemTextW(g_main, ID_NAME, wname, 32);
@@ -467,12 +565,11 @@ static BOOL write_params(const WCHAR *path, int mode, const char *hostip)
     if (!f) return FALSE;
     fprintf(f, "%s\n", kScreen[combo_sel(ID_SCREEN)].value);
     fprintf(f, "TRACKNAME=%s\n", kTracks[combo_sel(ID_TRACK)].value);
-    fprintf(f, "DRIVERID=%d\nDRIVERNAME=%s\n", combo_sel(ID_DRIVER), name);
+    fprintf(f, "DRIVERID=%d\nDRIVERNAME=%s\n", selected_driver_id(), name);
     fprintf(f, "NUMLAPS=%d\nFIELDSIZE=%d\n", laps, combo_sel(ID_FIELD) + 1);
     fprintf(f, "DAMAGE=%s\nDRAWDIST=%s\nINPUT=%s\n", kDamage[combo_sel(ID_DAMAGE)].value,
             kDrawDist[combo_sel(ID_DRAWDIST)].value, kInput[combo_sel(ID_INPUT)].value);
-    /* The original setup never allowed qualifying in leaderboard races. */
-    fprintf(f, "QUALIFY=%d\nLEADERBOARD=%d\nFLATSHADED=0\n", leaderboard ? 0 : checked(ID_QUALIFY), leaderboard);
+    fprintf(f, "QUALIFY=%d\nLEADERBOARD=0\nFLATSHADED=0\n", checked(ID_QUALIFY));
     /* The EA auth/score services are gone; point them at a closed local port
        so the engine fails fast and carries on. */
     fprintf(f, "EAAUTHURL=http://127.0.0.1:9/Authorize\nEACONTEXTID=0\n");
@@ -480,7 +577,7 @@ static BOOL write_params(const WCHAR *path, int mode, const char *hostip)
     /* No MASTER/HOSTIP means a solo race against AI cars. */
     if (mode == MODE_HOST) fprintf(f, "MASTER=1\n");
     else if (mode == MODE_JOIN) fprintf(f, "HOSTIP=%s\n", hostip);
-    fprintf(f, "XYZZY=1\n");
+    if (g_debug) fprintf(f, "XYZZY=1\n");
     fclose(f);
     return TRUE;
 }
@@ -496,30 +593,29 @@ static DWORD WINAPI wait_race(LPVOID p)
 
 static BOOL start_race(int mode, const char *hostip)
 {
-    static const WCHAR *sessions[] = {L"out\\shell\\single", L"out\\shell\\host", L"out\\shell\\join"};
-    WCHAR host_exe[MAX_PATH], game_dll[MAX_PATH], session[MAX_PATH], params[MAX_PATH];
+    static const WCHAR *sessions[] = {L"single", L"host", L"join"};
+    WCHAR game_dll[MAX_PATH], session[MAX_PATH], params[MAX_PATH];
     WCHAR cmd[4 * MAX_PATH];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     HANDLE thread;
 
     save_settings();
-    path_join(host_exe, L"build-wine-host\\host.exe");
-    path_join(game_dll, L"unpacked\\Registered_NASCAR\\NASCARHiQ\\eanascrx.dll");
+    join_path(game_dll, g_unpacked, L"Registered_NASCAR\\NASCARHiQ\\eanascrx.dll");
     /* One folder per mode, so a host and a joiner on the same PC don't collide. */
-    path_join(session, sessions[mode]);
+    join_path(session, g_data_dir, sessions[mode]);
     _snwprintf(params, MAX_PATH, L"%ls\\params.txt", session);
-    if (GetFileAttributesW(host_exe) == INVALID_FILE_ATTRIBUTES) { set_status(L"Missing build-wine-host\\host.exe; run tools/wine-host/build.sh."); return FALSE; }
-    if (GetFileAttributesW(game_dll) == INVALID_FILE_ATTRIBUTES) { set_status(L"Missing the game in unpacked\\; run tools/extract_disc.py."); return FALSE; }
+    if (GetFileAttributesW(g_host_exe) == INVALID_FILE_ATTRIBUTES) { set_status(L"Missing host.exe."); return FALSE; }
+    if (GetFileAttributesW(game_dll) == INVALID_FILE_ATTRIBUTES) { set_status(L"Missing extracted game files."); return FALSE; }
     SHCreateDirectoryExW(NULL, session, NULL);
     if (!write_params(params, mode, hostip)) { set_status(L"Cannot write params.txt."); return FALSE; }
-    if (!prepare_registry(host_exe)) { set_status(L"Could not write the registry settings."); return FALSE; }
+    if (!prepare_registry(g_host_exe)) { set_status(L"Could not write the registry settings."); return FALSE; }
 
-    _snwprintf(cmd, 4 * MAX_PATH, L"\"%ls\" --dll \"%ls\" --params \"%ls\" --title \"NASCAR Web Racing\"",
-               host_exe, game_dll, params);
+    _snwprintf(cmd, 4 * MAX_PATH, L"\"%ls\" --dll \"%ls\" --params \"%ls\" --title \"NWR 2000 Restoration\"",
+               g_host_exe, game_dll, params);
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
-    if (!CreateProcessW(host_exe, cmd, NULL, NULL, FALSE, 0, NULL, session, &si, &pi)) {
+    if (!CreateProcessW(g_host_exe, cmd, NULL, NULL, FALSE, 0, NULL, session, &si, &pi)) {
         set_status(L"Could not start host.exe.");
         return FALSE;
     }
@@ -539,7 +635,7 @@ static void local_player(Player *p, int flags)
 {
     GetDlgItemTextW(g_main, ID_NAME, p->name, 32);
     sanitize(p->name);
-    p->driver = combo_sel(ID_DRIVER);
+    p->driver = selected_driver_id();
     p->drawdist = combo_sel(ID_DRAWDIST);
     p->screen = combo_sel(ID_SCREEN);
     p->flags = flags;
@@ -551,7 +647,7 @@ static BOOL name_ok(void)
     WCHAR name[32];
     GetDlgItemTextW(g_main, ID_NAME, name, 32);
     if (name[0]) return TRUE;
-    set_status(L"Enter a driver name first.");
+    set_status(L"Enter a player name first.");
     SetFocus(item(ID_NAME));
     return FALSE;
 }
@@ -581,7 +677,7 @@ static void refresh_players(void)
 
 static void update_ui(void)
 {
-    static const int race_ids[] = {ID_TRACK, ID_LAPS, ID_LAPS_SPIN, ID_FIELD, ID_QUALIFY, ID_LEADERBOARD};
+    static const int race_ids[] = {ID_TRACK, ID_LAPS, ID_LAPS_SPIN, ID_FIELD, ID_QUALIFY};
     BOOL host = g_role == ROLE_HOST, client = g_role == ROLE_CLIENT;
     BOOL anyone_racing = (g_players[0].flags | g_players[1].flags) & PF_INGAME;
     int i;
@@ -632,9 +728,9 @@ static void send_line(const char *fmt, ...)
 
 static void host_send_settings(void)
 {
-    send_line("SETTINGS\t%d\t%d\t%d\t%d\t%d", combo_sel(ID_TRACK),
+    send_line("SETTINGS\t%d\t%d\t%d\t%d", combo_sel(ID_TRACK),
               clampi((int)GetDlgItemInt(g_main, ID_LAPS, NULL, FALSE), 1, 200),
-              combo_sel(ID_FIELD) + 1, checked(ID_QUALIFY), checked(ID_LEADERBOARD));
+              combo_sel(ID_FIELD) + 1, checked(ID_QUALIFY));
 }
 
 static void host_send_players(void)
@@ -659,6 +755,343 @@ static void host_system(const WCHAR *text)
     send_line("CHAT\t*\t%s", u);
 }
 
+typedef struct UpnpState {
+    char host[64], path[256], service[128], lan_ip[32], ext_ip[32];
+    int port, tcp_port, gen, ok;
+} UpnpState;
+
+static UpnpState g_upnp;
+static BOOL g_upnp_active;
+static int g_upnp_gen;
+
+static void format_local_ips(WCHAR *out, int cap)
+{
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    INTERFACE_INFO ifaces[32];
+    DWORD bytes = 0;
+    int i, n, pos = 0;
+    out[0] = 0;
+    if (s == INVALID_SOCKET) return;
+    if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, NULL, 0, ifaces, sizeof(ifaces), &bytes, NULL, NULL) == 0) {
+        n = (int)(bytes / sizeof(INTERFACE_INFO));
+        for (i = 0; i < n; i++) {
+            unsigned long ip;
+            char *str;
+            if (!(ifaces[i].iiFlags & IFF_UP) || (ifaces[i].iiFlags & IFF_LOOPBACK)) continue;
+            ip = ifaces[i].iiAddress.AddressIn.sin_addr.s_addr;
+            if (ip == 0 || (ntohl(ip) >> 16) == 0xA9FE) continue;
+            str = inet_ntoa(ifaces[i].iiAddress.AddressIn.sin_addr);
+            if (!str) continue;
+            pos += _snwprintf(out + pos, cap - pos, L"%ls%hs", pos ? L", " : L"", str);
+            if (pos >= cap - 1) break;
+        }
+    }
+    closesocket(s);
+}
+
+static int parse_http_url(const char *url, char *host, int host_cap, int *port, char *path, int path_cap)
+{
+    const char *p, *slash, *colon;
+    int len;
+    if (_strnicmp(url, "http://", 7) != 0) return 0;
+    p = url + 7;
+    slash = strchr(p, '/');
+    colon = strchr(p, ':');
+    if (colon && (!slash || colon < slash)) {
+        len = (int)(colon - p);
+        *port = atoi(colon + 1);
+    } else {
+        len = slash ? (int)(slash - p) : (int)strlen(p);
+        *port = 80;
+    }
+    if (len <= 0 || len >= host_cap || *port <= 0) return 0;
+    memcpy(host, p, len);
+    host[len] = 0;
+    lstrcpynA(path, slash ? slash : "/", path_cap);
+    return 1;
+}
+
+static int xml_tag_value(const char *xml, const char *end, const char *tag, char *out, int cap)
+{
+    char open[64], close[64];
+    const char *a, *b;
+    int len;
+    snprintf(open, sizeof(open), "<%s>", tag);
+    snprintf(close, sizeof(close), "</%s>", tag);
+    a = strstr(xml, open);
+    if (!a || (end && a >= end)) return 0;
+    a += strlen(open);
+    b = strstr(a, close);
+    if (!b || (end && b > end)) return 0;
+    while (a < b && (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n')) a++;
+    while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r' || b[-1] == '\n')) b--;
+    len = (int)(b - a);
+    if (len <= 0 || len >= cap) return 0;
+    memcpy(out, a, len);
+    out[len] = 0;
+    return 1;
+}
+
+static int upnp_http(const char *host, int port, const char *req, char *resp, int resp_cap, char *lan_ip, int lan_cap)
+{
+    struct sockaddr_in a;
+    SOCKET s;
+    DWORD tv = 2000;
+    int n, total = 0, len = (int)strlen(req), sent = 0;
+    unsigned long ip = inet_addr(host);
+    if (ip == INADDR_NONE) return 0;
+    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((u_short)port);
+    a.sin_addr.s_addr = ip;
+    if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0) { closesocket(s); return 0; }
+    if (lan_ip && lan_cap > 0) {
+        struct sockaddr_in loc;
+        int lsz = sizeof(loc);
+        if (getsockname(s, (struct sockaddr *)&loc, &lsz) == 0)
+            lstrcpynA(lan_ip, inet_ntoa(loc.sin_addr), lan_cap);
+    }
+    while (sent < len) {
+        n = send(s, req + sent, len - sent, 0);
+        if (n <= 0) { closesocket(s); return 0; }
+        sent += n;
+    }
+    while (total < resp_cap - 1) {
+        n = recv(s, resp + total, resp_cap - 1 - total, 0);
+        if (n <= 0) break;
+        total += n;
+    }
+    resp[total] = 0;
+    closesocket(s);
+    return total > 0;
+}
+
+static int upnp_soap(const UpnpState *u, const char *action, const char *body, char *resp, int resp_cap)
+{
+    char xml[1024], req[2048];
+    int xlen = snprintf(xml, sizeof(xml),
+        "<?xml version=\"1.0\"?>"
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+        "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+        "<s:Body><u:%s xmlns:u=\"%s\">%s</u:%s></s:Body></s:Envelope>",
+        action, u->service, body, action);
+    if (xlen <= 0 || xlen >= (int)sizeof(xml)) return 0;
+    snprintf(req, sizeof(req),
+        "POST %s HTTP/1.0\r\n"
+        "Host: %s:%d\r\n"
+        "Content-Type: text/xml; charset=\"utf-8\"\r\n"
+        "SOAPAction: \"%s#%s\"\r\n"
+        "Content-Length: %d\r\n"
+        "Connection: close\r\n\r\n%s",
+        u->path, u->host, u->port, u->service, action, xlen, xml);
+    if (!upnp_http(u->host, u->port, req, resp, resp_cap, NULL, 0)) return 0;
+    return strstr(resp, " 200 ") != NULL;
+}
+
+static int upnp_discover(UpnpState *u)
+{
+    static const char *targets[] = {
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+    };
+    static const char *services[] = {
+        "urn:schemas-upnp-org:service:WANIPConnection:1",
+        "urn:schemas-upnp-org:service:WANIPConnection:2",
+        "urn:schemas-upnp-org:service:WANPPPConnection:1",
+    };
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in dst;
+    DWORD tv = 1500;
+    char buf[2048], loc[256] = "";
+    char *xml = NULL;
+    int i, n;
+    if (s == INVALID_SOCKET) return 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(1900);
+    dst.sin_addr.s_addr = inet_addr("239.255.255.250");
+    for (i = 0; i < COUNT(targets); i++) {
+        n = snprintf(buf, sizeof(buf),
+            "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: %s\r\n\r\n",
+            targets[i]);
+        sendto(s, buf, n, 0, (struct sockaddr *)&dst, sizeof(dst));
+    }
+    for (i = 0; i < 8 && !loc[0]; i++) {
+        const char *p;
+        n = recvfrom(s, buf, sizeof(buf) - 1, 0, NULL, NULL);
+        if (n <= 0) break;
+        buf[n] = 0;
+        for (p = buf; *p; p++) {
+            if ((p == buf || p[-1] == '\n') && _strnicmp(p, "location:", 9) == 0) {
+                const char *v = p + 9, *e;
+                while (*v == ' ' || *v == '\t') v++;
+                e = v;
+                while (*e && *e != '\r' && *e != '\n') e++;
+                if (e > v && (int)(e - v) < (int)sizeof(loc)) {
+                    memcpy(loc, v, e - v);
+                    loc[e - v] = 0;
+                }
+                break;
+            }
+        }
+    }
+    closesocket(s);
+    if (!loc[0] || !parse_http_url(loc, u->host, sizeof(u->host), &u->port, u->path, sizeof(u->path))) return 0;
+
+    xml = (char *)malloc(32768);
+    if (!xml) return 0;
+    snprintf(buf, sizeof(buf), "GET %s HTTP/1.0\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+             u->path, u->host, u->port);
+    if (!upnp_http(u->host, u->port, buf, xml, 32768, u->lan_ip, sizeof(u->lan_ip))) { free(xml); return 0; }
+
+    for (i = 0; i < COUNT(services); i++) {
+        const char *st = strstr(xml, services[i]);
+        const char *svc_end;
+        char ctrl[255];
+        if (!st) continue;
+        svc_end = strstr(st, "</service>");
+        if (!xml_tag_value(st, svc_end, "controlURL", ctrl, sizeof(ctrl))) continue;
+        lstrcpynA(u->service, services[i], sizeof(u->service));
+        if (_strnicmp(ctrl, "http://", 7) == 0) {
+            if (!parse_http_url(ctrl, u->host, sizeof(u->host), &u->port, u->path, sizeof(u->path))) continue;
+        } else if (ctrl[0] == '/') {
+            lstrcpynA(u->path, ctrl, sizeof(u->path));
+        } else {
+            snprintf(u->path, sizeof(u->path), "/%s", ctrl);
+        }
+        free(xml);
+        return u->lan_ip[0] != 0;
+    }
+    free(xml);
+    return 0;
+}
+
+static int upnp_add_port(const UpnpState *u, int port, const char *proto)
+{
+    static const int leases[] = {3600, 0};
+    char body[512], resp[2048];
+    int i;
+    for (i = 0; i < 2; i++) {
+        snprintf(body, sizeof(body),
+            "<NewRemoteHost></NewRemoteHost>"
+            "<NewExternalPort>%d</NewExternalPort>"
+            "<NewProtocol>%s</NewProtocol>"
+            "<NewInternalPort>%d</NewInternalPort>"
+            "<NewInternalClient>%s</NewInternalClient>"
+            "<NewEnabled>1</NewEnabled>"
+            "<NewPortMappingDescription>NWR 2000 Restoration</NewPortMappingDescription>"
+            "<NewLeaseDuration>%d</NewLeaseDuration>",
+            port, proto, port, u->lan_ip, leases[i]);
+        if (upnp_soap(u, "AddPortMapping", body, resp, sizeof(resp))) return 1;
+    }
+    return 0;
+}
+
+static void upnp_del_port(const UpnpState *u, int port, const char *proto)
+{
+    char body[256], resp[1024];
+    snprintf(body, sizeof(body),
+        "<NewRemoteHost></NewRemoteHost>"
+        "<NewExternalPort>%d</NewExternalPort>"
+        "<NewProtocol>%s</NewProtocol>",
+        port, proto);
+    upnp_soap(u, "DeletePortMapping", body, resp, sizeof(resp));
+}
+
+static DWORD WINAPI upnp_open_thread(LPVOID p)
+{
+    UpnpState *u = (UpnpState *)p;
+    char resp[2048];
+    if (upnp_discover(u)) {
+        if (upnp_add_port(u, u->tcp_port, "TCP") && upnp_add_port(u, RACE_PORT, "UDP")) {
+            u->ok = 1;
+            if (upnp_soap(u, "GetExternalIPAddress", "", resp, sizeof(resp)))
+                xml_tag_value(resp, NULL, "NewExternalIPAddress", u->ext_ip, sizeof(u->ext_ip));
+        }
+    }
+    PostMessageW(g_main, WM_APP_UPNP, (WPARAM)u->gen, (LPARAM)u);
+    return 0;
+}
+
+static DWORD WINAPI upnp_close_thread(LPVOID p)
+{
+    UpnpState *u = (UpnpState *)p;
+    upnp_del_port(u, u->tcp_port, "TCP");
+    upnp_del_port(u, RACE_PORT, "UDP");
+    free(u);
+    return 0;
+}
+
+static void upnp_start(int tcp_port)
+{
+    UpnpState *u = (UpnpState *)calloc(1, sizeof(*u));
+    HANDLE th;
+    if (!u) return;
+    u->tcp_port = tcp_port;
+    u->gen = ++g_upnp_gen;
+    th = CreateThread(NULL, 0, upnp_open_thread, u, 0, NULL);
+    if (th) CloseHandle(th);
+    else free(u);
+}
+
+static void upnp_stop(BOOL wait)
+{
+    UpnpState *u;
+    HANDLE th;
+    g_upnp_gen++;
+    if (!g_upnp_active) return;
+    g_upnp_active = FALSE;
+    u = (UpnpState *)malloc(sizeof(*u));
+    if (!u) return;
+    *u = g_upnp;
+    th = CreateThread(NULL, 0, upnp_close_thread, u, 0, NULL);
+    if (th) {
+        if (wait) WaitForSingleObject(th, 800);
+        CloseHandle(th);
+    } else {
+        free(u);
+    }
+}
+
+static void on_upnp_done(int gen, UpnpState *u)
+{
+    WCHAR msg[256];
+    if (!u) return;
+    if (g_role != ROLE_HOST || gen != g_upnp_gen) {
+        if (u->ok) {
+            HANDLE th = CreateThread(NULL, 0, upnp_close_thread, u, 0, NULL);
+            if (th) CloseHandle(th);
+            else free(u);
+        } else {
+            free(u);
+        }
+        return;
+    }
+    if (u->ok) {
+        g_upnp = *u;
+        g_upnp_active = TRUE;
+        if (u->ext_ip[0] && u->tcp_port != ROOM_PORT)
+            _snwprintf(msg, 256, L"UPnP opened TCP %d & UDP %d. Public address: %hs:%d",
+                       u->tcp_port, RACE_PORT, u->ext_ip, u->tcp_port);
+        else if (u->ext_ip[0])
+            _snwprintf(msg, 256, L"UPnP opened TCP %d & UDP %d. Public IP: %hs",
+                       u->tcp_port, RACE_PORT, u->ext_ip);
+        else
+            _snwprintf(msg, 256, L"UPnP opened TCP %d & UDP %d.", u->tcp_port, RACE_PORT);
+        append_chat(NULL, msg);
+    } else {
+        _snwprintf(msg, 256, L"UPnP unavailable. For internet play, forward TCP %d & UDP %d or use a VPN (Tailscale/ZeroTier).",
+                   u->tcp_port, RACE_PORT);
+        append_chat(NULL, msg);
+    }
+    free(u);
+}
+
 static void open_lobby_socket(void);
 
 static void close_socket(SOCKET *s)
@@ -669,6 +1102,7 @@ static void close_socket(SOCKET *s)
 static void leave_room(const WCHAR *why)
 {
     int was_client = g_role == ROLE_CLIENT;
+    upnp_stop(FALSE);
     KillTimer(g_main, TIMER_JOIN);
     close_socket(&g_peer);
     close_socket(&g_listen);
@@ -863,8 +1297,20 @@ static void host_game(void)
     show_room(TRUE);
     update_ui();
     append_chat(NULL, L"Game created. Waiting for a driver to join.");
+    {
+        WCHAR ips[256], msg[320];
+        format_local_ips(ips, 256);
+        if (ips[0] && g_room_port != ROOM_PORT)
+            _snwprintf(msg, 320, L"Local/VPN IP(s): %ls (port %d; race uses UDP %d)", ips, g_room_port, RACE_PORT);
+        else if (ips[0])
+            _snwprintf(msg, 320, L"Local/VPN IP(s): %ls (TCP %d, UDP %d)", ips, g_room_port, RACE_PORT);
+        else
+            _snwprintf(msg, 320, L"Listening on TCP %d (room) and UDP %d (race).", g_room_port, RACE_PORT);
+        append_chat(NULL, msg);
+    }
     set_status(L"Hosting. Your race settings apply to everyone; Start race once the other driver is ready.");
     send_beacon();
+    upnp_start(g_room_port);
 }
 
 static void accept_peer(void)
@@ -1006,8 +1452,8 @@ static void client_line(char **f, int nf)
         append_chat(NULL, L"You joined the game. Press Ready when your settings are right.");
         set_status(L"In the game room. The host picks the race settings.");
         update_ui();
-    } else if (strcmp(f[0], "SETTINGS") == 0 && nf >= 6) {
-        set_race_controls(atoi(f[1]), atoi(f[2]), atoi(f[3]), atoi(f[4]), atoi(f[5]));
+    } else if (strcmp(f[0], "SETTINGS") == 0 && nf >= 5) {
+        set_race_controls(atoi(f[1]), atoi(f[2]), atoi(f[3]), atoi(f[4]));
     } else if (strcmp(f[0], "PLAYERS") == 0) {
         int i;
         memset(g_players, 0, sizeof(g_players));
@@ -1151,7 +1597,7 @@ static void player_settings_changed(void)
         local_player(&g_players[0], g_players[0].flags);
         host_send_players();
     } else if (g_role == ROLE_CLIENT && g_welcomed) {
-        send_line("PLAYER\t%d\t%d\t%d", combo_sel(ID_DRIVER), combo_sel(ID_DRAWDIST), combo_sel(ID_SCREEN));
+        send_line("PLAYER\t%d\t%d\t%d", selected_driver_id(), combo_sel(ID_DRAWDIST), combo_sel(ID_SCREEN));
     }
 }
 
@@ -1184,7 +1630,7 @@ static void on_command(int id, int code)
     case ID_LAPS:
         if (code == EN_CHANGE) race_settings_changed();
         break;
-    case ID_QUALIFY: case ID_LEADERBOARD:
+    case ID_QUALIFY:
         if (code == BN_CLICKED) race_settings_changed();
         break;
     case ID_DRIVER: case ID_DRAWDIST: case ID_SCREEN:
@@ -1245,6 +1691,9 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_RACE_DONE:
         race_done();
         return 0;
+    case WM_APP_UPNP:
+        on_upnp_done((int)wp, (UpnpState *)lp);
+        return 0;
     case WM_CTLCOLORSTATIC:
         if ((HWND)lp == item(ID_CHATLOG)) break;
         SetBkMode((HDC)wp, TRANSPARENT);
@@ -1252,6 +1701,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CLOSE:
         save_settings();
         if (g_role == ROLE_HOST) send_line("BYE\tclosed");
+        upnp_stop(TRUE);
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -1268,17 +1718,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     WNDCLASSW wc;
     WSADATA wsa;
     RECT wr = {0, 0, 864, 504};
-    WCHAR dir[MAX_PATH];
     MSG m;
     (void)prev; (void)cmdline;
 
     g_inst = inst;
     InitCommonControlsEx(&icc);
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    find_root();
-    path_join(dir, L"out\\shell");
-    SHCreateDirectoryExW(NULL, dir, NULL);
-    path_join(g_ini, L"out\\shell\\shell.ini");
+    find_paths();
+    SHCreateDirectoryExW(NULL, g_data_dir, NULL);
+    if (!ensure_game_files()) { WSACleanup(); return 0; }
     load_drivers();
     g_my_id = GetTickCount() ^ (GetCurrentProcessId() << 16) ^ 0x5A17C0DEu;
 
@@ -1294,7 +1742,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     wc.lpszClassName = L"NWRShell";
     RegisterClassW(&wc);
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    g_main = CreateWindowW(L"NWRShell", L"NASCAR Web Racing", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+    g_main = CreateWindowW(L"NWRShell", L"NWR 2000 Restoration", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                            CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
                            NULL, NULL, inst, NULL);
     create_controls(load_icons());
