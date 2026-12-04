@@ -1,13 +1,17 @@
 // nwr-dump: prints structure and statistics for NASCAR Web Racing asset files.
-//   nwr-dump <file.grd|file.jpc|file.jpm> [...]
+//   nwr-dump <file.grd|file.jpc|file.jpm|file.obj|file.bin> [...]
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <map>
 #include <string>
 
+#include "formats/ai.hpp"
 #include "formats/grd.hpp"
 #include "formats/jpc.hpp"
+#include "formats/obj.hpp"
 
 namespace {
 
@@ -76,11 +80,82 @@ void dump_jpc(const std::string& path) {
     }
 }
 
+void dump_obj(const std::string& path) {
+    const nwr::Bytes b = nwr::read_file(path);
+    const nwr::Obj o = nwr::parse_obj(b);
+    std::printf("%s: obj, %zu bytes\n", path.c_str(), b.size());
+    std::printf("  header vertices %zu, polygons %zu, extra %u %u %u %u, trailer %u %u\n", o.vertices.size(),
+                o.polys.size(), o.header_extra[0], o.header_extra[1], o.header_extra[2], o.header_extra[3],
+                o.trailer[0], o.trailer[1]);
+    std::printf("  sections vertices [0x%06x..0x%06x] polygons [0x%06x..0x%06x] tail [0x%06x..0x%06x]\n",
+                28u, o.vertices_end, o.vertices_end, o.polygons_end, o.polygons_end, o.file_size);
+
+    nwr::ObjVertex lo{INT16_MAX, INT16_MAX, INT16_MAX}, hi{INT16_MIN, INT16_MIN, INT16_MIN};
+    int u_lo = 255, u_hi = 0, v_lo = 255, v_hi = 0;
+    std::map<int, int> sizes, aux_values;
+    for (const auto& v : o.vertices) {
+        lo = {static_cast<std::int16_t>(std::min(lo.x, v.x)), static_cast<std::int16_t>(std::min(lo.y, v.y)),
+              static_cast<std::int16_t>(std::min(lo.z, v.z))};
+        hi = {static_cast<std::int16_t>(std::max(hi.x, v.x)), static_cast<std::int16_t>(std::max(hi.y, v.y)),
+              static_cast<std::int16_t>(std::max(hi.z, v.z))};
+    }
+    for (const auto& p : o.polys) {
+        sizes[p.num_verts]++;
+        aux_values[p.aux]++;
+        for (int k = 0; k < p.num_verts; ++k) {
+            u_lo = std::min(u_lo, static_cast<int>(p.uv[k][0]));
+            u_hi = std::max(u_hi, static_cast<int>(p.uv[k][0]));
+            v_lo = std::min(v_lo, static_cast<int>(p.uv[k][1]));
+            v_hi = std::max(v_hi, static_cast<int>(p.uv[k][1]));
+        }
+    }
+    std::printf("  bounds x[%d..%d] y[%d..%d] z[%d..%d]\n", lo.x, hi.x, lo.y, hi.y, lo.z, hi.z);
+    std::printf("  polygon sizes:");
+    for (auto [k, v] : sizes) std::printf(" %d-gon x%d", k, v);
+    std::printf("\n  uv range u[%d..%d] v[%d..%d], aux distinct values %zu\n", u_lo, u_hi, v_lo, v_hi, aux_values.size());
+    std::printf("  tail %zu records (%zu bytes)\n", o.tail.size(), b.size() - o.polygons_end);
+    if (!o.tail.empty()) {
+        const auto& t = o.tail.front();
+        std::printf("  tail[0] verts %u %u pos (%d, %d, %d) extra %u %u %u %u\n", t.vert0, t.vert1, t.x, t.y, t.z,
+                    t.extra[0], t.extra[1], t.extra[2], t.extra[3]);
+    }
+}
+
+void dump_ai(const std::string& path) {
+    const nwr::Bytes b = nwr::read_file(path);
+    const nwr::AiLine line = nwr::parse_ai(b);
+    std::printf("%s: ai, %zu bytes, %zu records (56 bytes each)\n", path.c_str(), b.size(), line.points.size());
+    float lo[3] = {line.points.front().f[0], line.points.front().f[1], line.points.front().f[2]};
+    float hi[3] = {lo[0], lo[1], lo[2]};
+    float field6_lo = line.points.front().f[6], field6_hi = field6_lo;
+    float norm_lo = 1e30f, norm_hi = -1e30f;
+    for (const auto& p : line.points) {
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = std::min(lo[k], p.f[k]);
+            hi[k] = std::max(hi[k], p.f[k]);
+        }
+        field6_lo = std::min(field6_lo, p.f[6]);
+        field6_hi = std::max(field6_hi, p.f[6]);
+        const float n = std::sqrt(p.f[3] * p.f[3] + p.f[4] * p.f[4]);
+        norm_lo = std::min(norm_lo, n);
+        norm_hi = std::max(norm_hi, n);
+    }
+    std::printf("  position x[%.1f..%.1f] y[%.1f..%.1f] z[%.1f..%.1f]\n", lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
+    std::printf("  scaled by %.4f: x[%.1f..%.1f] y[%.1f..%.1f] z[%.1f..%.1f]\n", nwr::kAiToGrdScale,
+                lo[0] * nwr::kAiToGrdScale, hi[0] * nwr::kAiToGrdScale, lo[1] * nwr::kAiToGrdScale,
+                hi[1] * nwr::kAiToGrdScale, lo[2] * nwr::kAiToGrdScale, hi[2] * nwr::kAiToGrdScale);
+    std::printf("  lateral |n| %.4f..%.4f, field6 %.1f..%.1f (unverified)\n", norm_lo, norm_hi, field6_lo, field6_hi);
+    const auto& p = line.points.front();
+    std::printf(
+        "  record[0] pos (%.2f, %.2f, %.2f) n (%.4f, %.4f) f5 %.1f f6 %.1f f7..f11 %.1f %.1f %.1f %.1f %.1f\n",
+        p.f[0], p.f[1], p.f[2], p.f[3], p.f[4], p.f[5], p.f[6], p.f[7], p.f[8], p.f[9], p.f[10], p.f[11]);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <file.grd|file.jpc|file.jpm> [...]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <file.grd|file.jpc|file.jpm|file.obj|file.bin> [...]\n", argv[0]);
         return 2;
     }
     int rc = 0;
@@ -89,6 +164,8 @@ int main(int argc, char** argv) {
         try {
             if (ends_with(path, ".grd")) dump_grd(path);
             else if (ends_with(path, ".jpc") || ends_with(path, ".jpm")) dump_jpc(path);
+            else if (ends_with(path, ".obj")) dump_obj(path);
+            else if (ends_with(path, ".bin")) dump_ai(path);
             else {
                 std::fprintf(stderr, "%s: unknown file type\n", path.c_str());
                 rc = 1;

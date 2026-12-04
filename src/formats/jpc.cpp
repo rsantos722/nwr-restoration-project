@@ -1,11 +1,6 @@
 #include "jpc.hpp"
 
-#include <cstdio>
-
-#ifdef NWR_HAVE_JPEG
-#include <jpeglib.h>
-#include <csetjmp>
-#endif
+#include "jpeg.hpp"
 
 namespace nwr {
 
@@ -83,57 +78,18 @@ std::vector<std::uint8_t> decode_mask(const std::uint8_t* runs, std::size_t n, s
     return out;
 }
 
-#ifdef NWR_HAVE_JPEG
-namespace {
-struct JpegErr {
-    jpeg_error_mgr mgr;
-    std::jmp_buf jump;
-};
-void on_jpeg_error(j_common_ptr c) {
-    std::longjmp(reinterpret_cast<JpegErr*>(c->err)->jump, 1);
-}
-}  // namespace
-
 Image decode_jpc_entry(const Bytes& b, const JpcEntry& e) {
-    Image img;
-    jpeg_decompress_struct cinfo{};
-    JpegErr err{};
-    cinfo.err = jpeg_std_error(&err.mgr);
-    err.mgr.error_exit = on_jpeg_error;
-    std::vector<std::uint8_t> rgb;
-    if (setjmp(err.jump)) {
-        jpeg_destroy_decompress(&cinfo);
-        throw FormatError("jpc: JPEG decode failed");
-    }
-    jpeg_create_decompress(&cinfo);
-    jpeg_mem_src(&cinfo, b.data() + e.jpeg_offset, e.jpeg_size);
-    jpeg_read_header(&cinfo, TRUE);
-    cinfo.out_color_space = JCS_RGB;
-    jpeg_start_decompress(&cinfo);
-    img.width = static_cast<int>(cinfo.output_width);
-    img.height = static_cast<int>(cinfo.output_height);
-    rgb.resize(static_cast<std::size_t>(img.width) * img.height * 3);
-    while (cinfo.output_scanline < cinfo.output_height) {
-        JSAMPROW row = rgb.data() + static_cast<std::size_t>(cinfo.output_scanline) * img.width * 3;
-        jpeg_read_scanlines(&cinfo, &row, 1);
-    }
-    jpeg_finish_decompress(&cinfo);
-    jpeg_destroy_decompress(&cinfo);
-
-    const std::size_t n = static_cast<std::size_t>(img.width) * img.height;
-    std::vector<std::uint8_t> alpha;
-    if (e.mask_size) alpha = decode_mask(b.data() + e.mask_offset, e.mask_size, n);
-    img.argb.resize(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        const std::uint32_t a = alpha.empty() ? 0xFF : alpha[i];
-        img.argb[i] = (a << 24) | (rgb[3 * i] << 16) | (rgb[3 * i + 1] << 8) | rgb[3 * i + 2];
+    require(e.jpeg_offset <= b.size() && e.jpeg_size <= b.size() - e.jpeg_offset,
+            "jpc: JPEG entry outside file");
+    require(e.mask_offset <= b.size() && e.mask_size <= b.size() - e.mask_offset,
+            "jpc: mask entry outside file");
+    Image img = decode_jpeg(b.data() + e.jpeg_offset, e.jpeg_size);
+    if (e.mask_size) {
+        const auto alpha = decode_mask(b.data() + e.mask_offset, e.mask_size, img.argb.size());
+        for (std::size_t i = 0; i < img.argb.size(); ++i)
+            img.argb[i] = (img.argb[i] & 0x00FFFFFFu) | (std::uint32_t(alpha[i]) << 24);
     }
     return img;
 }
-#else
-Image decode_jpc_entry(const Bytes&, const JpcEntry&) {
-    throw FormatError("built without JPEG support");
-}
-#endif
 
 }  // namespace nwr

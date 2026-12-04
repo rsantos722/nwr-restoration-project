@@ -21,8 +21,11 @@ endif()
 
 # Format parsers: no third-party dependencies except optional libjpeg.
 add_library(nwr_formats STATIC
+    src/formats/ai.cpp
     src/formats/grd.cpp
-    src/formats/jpc.cpp)
+    src/formats/jpc.cpp
+    src/formats/jpeg.cpp
+    src/formats/obj.cpp)
 target_include_directories(nwr_formats PUBLIC src)
 
 if(NWR_WITH_JPEG)

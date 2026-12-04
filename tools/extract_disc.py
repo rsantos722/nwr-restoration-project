@@ -23,6 +23,7 @@ SECTOR_DATA_SIZE = 2048
 # (sector_size, user_data_offset) candidates for ISO 9660 / CD-ROM images.
 SECTOR_LAYOUTS = (
     (2048, 0),    # plain .iso
+    (2336, 8),    # raw CD-ROM MODE2/2336 (.bin)
     (2352, 16),   # raw CD-ROM MODE1/2352 (.bin)
     (2352, 24),   # raw CD-ROM MODE2/2352 Form 1 (.bin)
 )

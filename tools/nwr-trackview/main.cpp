@@ -3,6 +3,8 @@
 //
 //   nwr-trackview [--data DIR] [--track ATL] [--size 640x480] [--shot out.bmp]
 //                 [--cam x,y,z,yaw_deg,pitch_deg]
+//                 [--ai] [--ai-scale S] [--cars N] [--car-model NAME]
+//                 [--skin FILE] [--car-scale S]
 //
 // Window controls: W/S move, A/D strafe, Q/E down/up, arrows turn, Shift fast,
 // P prints the camera, Esc quits.
@@ -16,8 +18,11 @@
 #include <string>
 #include <vector>
 
+#include "formats/ai.hpp"
 #include "formats/grd.hpp"
+#include "formats/jpeg.hpp"
 #include "formats/jpc.hpp"
+#include "formats/obj.hpp"
 #include "render/soft_raster.hpp"
 
 #ifdef NWR_HAVE_SDL3
@@ -35,6 +40,14 @@ struct Options {
     std::string shot;
     bool have_cam = false;
     nwr::Camera cam;
+    bool ai = false;
+    float ai_scale = nwr::kAiToGrdScale;
+    int cars = 0;
+    std::string car_model = "stock01";
+    std::string skin;
+    // The supplied car meshes are ~596 units long; 0.5 gives roughly a 200 in
+    // NASCAR body in .grd units. The file has no scale field.
+    float car_scale = 0.5f;
 };
 
 // Bristol is "BRI" in the host page parameters but its files are "brn".
@@ -49,11 +62,21 @@ struct Scene {
     std::vector<nwr::Image> images;
     std::vector<nwr::Texture> textures;
     nwr::GrdVertex lo{}, hi{};
+
+    bool have_ai = false;
+    nwr::AiLine ai;
+
+    bool have_car = false;
+    nwr::Obj car;
+    nwr::Image car_skin;
+    nwr::Texture car_texture;
+    bool have_car_skin = false;
 };
 
 Scene load_scene(const Options& o) {
     Scene s;
-    const std::string base = o.data_dir + "/track/" + track_stem(o.track);
+    const std::string stem = track_stem(o.track);
+    const std::string base = o.data_dir + "/track/" + stem;
     s.grd = nwr::parse_grd(nwr::read_file(base + ".grd"));
     const nwr::Bytes jb = nwr::read_file(base + ".jpc");
     const nwr::Jpc jpc = nwr::parse_jpc(jb);
@@ -67,6 +90,29 @@ Scene load_scene(const Options& o) {
     }
     std::printf("loaded %s: %zu vertices, %zu polygons, %zu textures\n", base.c_str(), s.grd.vertices.size(),
                 s.grd.polys.size(), s.textures.size());
+
+    if (o.ai || o.cars > 0) {
+        const std::string ai_path = o.data_dir + "/ai/" + stem + ".bin";
+        s.ai = nwr::parse_ai(nwr::read_file(ai_path));
+        s.have_ai = true;
+        std::printf("loaded %s: %zu AI points (x %.4f)\n", ai_path.c_str(), s.ai.points.size(), o.ai_scale);
+    }
+    if (o.cars > 0) {
+        const std::string car_path = o.data_dir + "/" + o.car_model + ".obj";
+        s.car = nwr::parse_obj(nwr::read_file(car_path));
+        s.have_car = true;
+        std::printf("loaded %s: %zu vertices, %zu polygons\n", car_path.c_str(), s.car.vertices.size(),
+                    s.car.polys.size());
+        const std::string skin_path = o.skin.empty() ? o.data_dir + "/carskins/24_dupon.jpg" : o.skin;
+        try {
+            s.car_skin = nwr::decode_jpeg(nwr::read_file(skin_path));
+            s.car_texture = {s.car_skin.width, s.car_skin.height, s.car_skin.argb.data()};
+            s.have_car_skin = true;
+            std::printf("loaded %s: %dx%d car skin\n", skin_path.c_str(), s.car_skin.width, s.car_skin.height);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "warning: %s: %s (cars drawn flat)\n", skin_path.c_str(), e.what());
+        }
+    }
     return s;
 }
 
@@ -81,7 +127,70 @@ nwr::Camera default_camera(const Scene& s) {
     return c;
 }
 
-void render(const Scene& s, nwr::SoftRaster& r, const nwr::Camera& cam) {
+nwr::Vec3 scaled_ai(const nwr::AiPoint& p, float scale) {
+    return {p.f[0] * scale, p.f[1] * scale, p.f[2] * scale};
+}
+
+void draw_ai_line(const Scene& s, nwr::SoftRaster& r, float scale) {
+    const float half_width = 15.0f;
+    const float lift = 4.0f;
+    for (std::size_t i = 0; i + 1 < s.ai.points.size(); ++i) {
+        nwr::Vec3 a = scaled_ai(s.ai.points[i], scale);
+        nwr::Vec3 b = scaled_ai(s.ai.points[i + 1], scale);
+        const float dx = b.x - a.x, dy = b.y - a.y;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len < 1e-3f) continue;
+        const float nx = -dy / len * half_width, ny = dx / len * half_width;
+        a.z += lift;
+        b.z += lift;
+        const nwr::RasterVertex quad[4] = {
+            {{a.x + nx, a.y + ny, a.z}, 0, 0},
+            {{b.x + nx, b.y + ny, b.z}, 0, 0},
+            {{b.x - nx, b.y - ny, b.z}, 0, 0},
+            {{a.x - nx, a.y - ny, a.z}, 0, 0},
+        };
+        r.draw_poly(quad, 4, nullptr, 0xFFFFC400);
+    }
+}
+
+void draw_cars(const Scene& s, nwr::SoftRaster& r, const Options& o) {
+    const std::size_t count = s.ai.points.size();
+    if (!s.have_car || count < 2) return;
+    const int n = std::min<int>(o.cars, static_cast<int>(count - 1));
+    const nwr::Texture* tex = s.have_car_skin ? &s.car_texture : nullptr;
+    const float tex_w = s.have_car_skin ? static_cast<float>(s.car_texture.width) / 256.0f : 1.0f;
+    const float tex_h = s.have_car_skin ? static_cast<float>(s.car_texture.height) / 256.0f : 1.0f;
+    nwr::RasterVertex rv[4];
+    for (int c = 0; c < n; ++c) {
+        const std::size_t idx = n == 1 ? 0 : static_cast<std::size_t>(c) * (count - 1) / n;
+        const nwr::Vec3 p = scaled_ai(s.ai.points[idx], o.ai_scale);
+        const nwr::Vec3 q = scaled_ai(s.ai.points[idx + 1], o.ai_scale);
+        float dx = q.x - p.x, dy = q.y - p.y;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len > 1e-3f) {
+            dx /= len;
+            dy /= len;
+        } else {
+            dx = 0;
+            dy = 1;
+        }
+        const nwr::Vec3 right{dy, -dx, 0};
+        const nwr::Vec3 fwd{dx, dy, 0};
+        const nwr::Vec3 origin{p.x, p.y, p.z + 2.0f};
+        for (const auto& poly : s.car.polys) {
+            for (int k = 0; k < poly.num_verts; ++k) {
+                const auto& v = s.car.vertices[poly.vert[k]];
+                const float x = v.x * o.car_scale, y = v.y * o.car_scale, z = v.z * o.car_scale;
+                rv[k] = {{origin.x + right.x * x + fwd.x * y, origin.y + right.y * x + fwd.y * y,
+                          origin.z + z},
+                         poly.uv[k][0] * tex_w, poly.uv[k][1] * tex_h};
+            }
+            r.draw_poly(rv, poly.num_verts, tex, 0xFFB03030);
+        }
+    }
+}
+
+void render(const Scene& s, nwr::SoftRaster& r, const nwr::Camera& cam, const Options& o) {
     r.clear(0xFF5A7FB0);  // sky
     r.begin(cam);
     nwr::RasterVertex rv[4];
@@ -94,6 +203,8 @@ void render(const Scene& s, nwr::SoftRaster& r, const nwr::Camera& cam) {
         const nwr::Texture* tex = p.texture < s.textures.size() ? &s.textures[p.texture] : nullptr;
         r.draw_poly(rv, p.num_verts, tex, 0xFFFF00FF);  // magenta marks a missing texture
     }
+    if (s.have_ai && o.ai) draw_ai_line(s, r, o.ai_scale);
+    if (s.have_car && o.cars > 0) draw_cars(s, r, o);
 }
 
 bool write_bmp(const std::string& path, const nwr::SoftRaster& r) {
@@ -174,7 +285,7 @@ int run_window(const Scene& s, const Options& o, nwr::Camera cam) {
         cam.pos.y += (fy * mv - fx * st) * speed;
         cam.pos.z += ((k[SDL_SCANCODE_E] ? 1.0f : 0.0f) - (k[SDL_SCANCODE_Q] ? 1.0f : 0.0f)) * speed;
 
-        render(s, r, cam);
+        render(s, r, cam, o);
         SDL_UpdateTexture(tex, nullptr, r.pixels(), o.width * 4);
         SDL_RenderClear(ren);
         SDL_RenderTexture(ren, tex, nullptr, nullptr);
@@ -191,8 +302,14 @@ int run_window(const Scene& s, const Options& o, nwr::Camera cam) {
 int usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s [--data DIR] [--track ATL] [--size WxH] [--shot out.bmp] [--cam x,y,z,yaw,pitch]\n"
+                 "          [--ai] [--ai-scale S] [--cars N] [--car-model NAME]\n"
+                 "          [--skin FILE] [--car-scale S]\n"
                  "  DIR defaults to $NWR_DATA_DIR, then unpacked/NASCAR/NASCARHiQ/data\n"
-                 "  tracks: ATL BRI DAR LAS MAR PHO POC SEA TAL WAT\n",
+                 "  tracks: ATL BRI DAR LAS MAR PHO POC SEA TAL WAT\n"
+                 "  --ai draws ai/<track>.bin; --ai-scale defaults to 0.6667 (empirical .grd scale)\n"
+                 "  --cars N places N static cars on the AI line (implies loading the AI file)\n"
+                 "  --car-model defaults to stock01; --skin defaults to DIR/carskins/24_dupon.jpg\n"
+                 "  --car-scale defaults to 0.5\n",
                  argv0);
     return 2;
 }
@@ -209,7 +326,18 @@ int main(int argc, char** argv) {
         if (a == "--data" && has_val) o.data_dir = argv[++i];
         else if (a == "--track" && has_val) o.track = argv[++i];
         else if (a == "--shot" && has_val) o.shot = argv[++i];
-        else if (a == "--size" && has_val) {
+        else if (a == "--ai") o.ai = true;
+        else if (a == "--ai-scale" && has_val) {
+            if (std::sscanf(argv[++i], "%f", &o.ai_scale) != 1 || !std::isfinite(o.ai_scale) || o.ai_scale <= 0)
+                return usage(argv[0]);
+        } else if (a == "--cars" && has_val) {
+            if (std::sscanf(argv[++i], "%d", &o.cars) != 1 || o.cars <= 0) return usage(argv[0]);
+        } else if (a == "--car-model" && has_val) o.car_model = argv[++i];
+        else if (a == "--skin" && has_val) o.skin = argv[++i];
+        else if (a == "--car-scale" && has_val) {
+            if (std::sscanf(argv[++i], "%f", &o.car_scale) != 1 || !std::isfinite(o.car_scale) || o.car_scale <= 0)
+                return usage(argv[0]);
+        } else if (a == "--size" && has_val) {
             if (std::sscanf(argv[++i], "%dx%d", &o.width, &o.height) != 2) return usage(argv[0]);
         } else if (a == "--cam" && has_val) {
             float yaw = 0, pitch = 0;
@@ -227,7 +355,7 @@ int main(int argc, char** argv) {
         const nwr::Camera cam = o.have_cam ? o.cam : default_camera(s);
         if (!o.shot.empty()) {
             nwr::SoftRaster r(o.width, o.height);
-            render(s, r, cam);
+            render(s, r, cam, o);
             if (!write_bmp(o.shot, r)) {
                 std::fprintf(stderr, "cannot write %s\n", o.shot.c_str());
                 return 1;

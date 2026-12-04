@@ -2,8 +2,7 @@
 
 Project to make the 2001 build of **NASCAR Web Racing** from the EA Sports Online Demo Disc playable again. This project is still in its early stages, and nothing is playable at the moment.
 
-No original game files are in this repository. You must provide a copy of the EA Sports Online Demo Disc (CRC:555f4693 
-MD5: a9732b61a5f86562d0c7a2440bd725b7 SHA1: 97e306b251e2525a42f4c19eb5583bd875f41fbd).
+No original game files are in this repository. You must provide a copy of the EA Sports Online Demo Disc (CRC:555f4693 / MD5:a9732b61a5f86562d0c7a2440bd725b7)
 
 See [docs/original.md](docs/original.md) for reverse-engineering notes on the original binaries, registry keys, launch parameters, and unparsed formats.
 
@@ -34,5 +33,3 @@ build/nwr-trackview --data $DATA --track BRI
 # Render one frame to BMP without a window
 build/nwr-trackview --data $DATA --track ATL --shot atl.bmp
 ```
-
-`$DATA` is the `NASCAR/NASCARHiQ/data` directory. Track codes: `ATL` `BRI` `DAR` `LAS` `MAR` `PHO` `POC` `SEA` `TAL` `WAT`.

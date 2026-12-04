@@ -37,6 +37,13 @@ inline std::int32_t rd_i32(const Bytes& b, std::size_t off) {
     return static_cast<std::int32_t>(rd_u32(b, off));
 }
 
+inline std::int16_t rd_i16(const Bytes& b, std::size_t off) {
+    const std::uint16_t u = rd_u16(b, off);
+    std::int16_t s;
+    std::memcpy(&s, &u, sizeof s);
+    return s;
+}
+
 inline float rd_f32(const Bytes& b, std::size_t off) {
     std::uint32_t u = rd_u32(b, off);
     float f;

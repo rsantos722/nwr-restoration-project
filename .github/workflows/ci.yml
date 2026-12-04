@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux, JPEG
+            os: ubuntu-latest
+            jpeg: ON
+            sdl3: OFF
+            packages: linux
+          - name: macOS, JPEG + SDL3
+            os: macos-latest
+            jpeg: ON
+            sdl3: ON
+            packages: macos
+          - name: Linux, no optional dependencies
+            os: ubuntu-latest
+            jpeg: OFF
+            sdl3: OFF
+            packages: none
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux dependencies
+        if: matrix.packages == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libjpeg-dev
+
+      - name: Install macOS dependencies
+        if: matrix.packages == 'macos'
+        run: brew install jpeg-turbo sdl3
+
+      - name: Ensure no game data is present
+        run: test ! -e unpacked
+
+      - name: Configure
+        env:
+          NWR_WITH_JPEG: ${{ matrix.jpeg }}
+          NWR_WITH_SDL3: ${{ matrix.sdl3 }}
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DNWR_WITH_JPEG="$NWR_WITH_JPEG"
+          -DNWR_WITH_SDL3="$NWR_WITH_SDL3"
+
+      - name: Verify JPEG was found
+        if: matrix.jpeg == 'ON'
+        run: grep -q -- '-DNWR_HAVE_JPEG' build/compile_commands.json
+
+      - name: Verify SDL3 was found
+        if: matrix.sdl3 == 'ON'
+        run: grep -q -- '-DNWR_HAVE_SDL3' build/compile_commands.json
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test without game data
+        run: ctest --test-dir build --output-on-failure
+
+  python-tests:
+    name: Python tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+          - name: macOS
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Ensure no game data is present
+        run: test ! -e unpacked
+      - name: Test extract_disc.py
+        run: python3 tests/test_extract_disc.py
