@@ -29,6 +29,7 @@
 #include <wchar.h>
 
 #include "extract.h"
+#include "joydlg.h"
 
 #define WM_APP_RACE_DONE (WM_APP + 1)
 #define WM_APP_UDP       (WM_APP + 2)
@@ -53,7 +54,7 @@
 enum {
     ID_NAME = 100,
     ID_TRACK, ID_LAPS, ID_LAPS_SPIN, ID_FIELD, ID_QUALIFY,
-    ID_DRIVER, ID_DAMAGE, ID_DRAWDIST, ID_SCREEN, ID_INPUT,
+    ID_DRIVER, ID_DAMAGE, ID_DRAWDIST, ID_SCREEN, ID_INPUT, ID_INPUT_CFG,
     ID_STATUS,
     /* lobby view */
     ID_LOBBYLABEL, ID_GAMES, ID_HOSTGAME, ID_JOINGAME, ID_SINGLE, ID_IPLABEL, ID_HOSTIP, ID_JOINIP,
@@ -81,7 +82,7 @@ static const Choice kScreen[] = {
     {L"Large (640x480)", "WIDTH=640\nHEIGHT=480"},
 };
 static const WCHAR *kScreenShort[] = {L"320x240", L"480x320", L"640x480"};
-static const Choice kInput[] = {{L"Keyboard", "0"}, {L"Joystick", "1"}};
+static const Choice kInput[] = {{L"Keyboard", "0"}, {L"Joystick / Wheel", "1"}};
 #define COUNT(a) (int)(sizeof(a) / sizeof((a)[0]))
 
 /* Icons from the original MatchMaker skin, in image-list order. */
@@ -467,7 +468,16 @@ static void create_controls(HIMAGELIST icons)
     add_combo(L"Damage:", y + 52, ID_DAMAGE, kDamage, COUNT(kDamage), ini_int(L"damage", 1));
     add_combo(L"Draw distance:", y + 82, ID_DRAWDIST, kDrawDist, COUNT(kDrawDist), ini_int(L"drawdist", 1));
     add_combo(L"Screen size:", y + 112, ID_SCREEN, kScreen, COUNT(kScreen), ini_int(L"screen", 2));
-    add_combo(L"Control:", y + 142, ID_INPUT, kInput, COUNT(kInput), ini_int(L"input", 0));
+    {
+        HWND c;
+        int sel = clampi(ini_int(L"input", 0), 0, COUNT(kInput) - 1);
+        add_label(L"Control:", y + 142);
+        c = add(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 144, y + 142, 140, 300, ID_INPUT);
+        for (i = 0; i < COUNT(kInput); i++) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)kInput[i].label);
+        SendMessageW(c, CB_SETCURSEL, sel, 0);
+        c = add(WC_BUTTONW, L"Configure...", BS_PUSHBUTTON | WS_TABSTOP, 290, y + 141, 94, 23, ID_INPUT_CFG);
+        EnableWindow(c, sel == 1);
+    }
 
     add(WC_STATICW, L"", SS_LEFT, 16, 388, 384, 112, ID_STATUS);
 
@@ -611,8 +621,9 @@ static BOOL start_race(int mode, const char *hostip)
     if (!write_params(params, mode, hostip)) { set_status(L"Cannot write params.txt."); return FALSE; }
     if (!prepare_registry(g_host_exe)) { set_status(L"Could not write the registry settings."); return FALSE; }
 
-    _snwprintf(cmd, 4 * MAX_PATH, L"\"%ls\" --dll \"%ls\" --params \"%ls\" --title \"NWR 2000 Restoration\"",
-               g_host_exe, game_dll, params);
+    _snwprintf(cmd, 4 * MAX_PATH,
+               L"\"%ls\" --dll \"%ls\" --params \"%ls\" --joy-config \"%ls\" --title \"NWR 2000 Restoration\"",
+               g_host_exe, game_dll, params, g_ini);
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
     if (!CreateProcessW(g_host_exe, cmd, NULL, NULL, FALSE, 0, NULL, session, &si, &pi)) {
@@ -1635,6 +1646,15 @@ static void on_command(int id, int code)
         break;
     case ID_DRIVER: case ID_DRAWDIST: case ID_SCREEN:
         if (code == CBN_SELCHANGE) player_settings_changed();
+        break;
+    case ID_INPUT:
+        if (code == CBN_SELCHANGE) {
+            EnableWindow(item(ID_INPUT_CFG), combo_sel(ID_INPUT) == 1);
+            save_settings();
+        }
+        break;
+    case ID_INPUT_CFG:
+        show_joy_dialog(g_main, g_inst, g_font, g_ini);
         break;
     case ID_HOSTGAME: host_game(); break;
     case ID_JOINGAME: join_selected(); break;

@@ -15,8 +15,8 @@ UNSHIELD="
     tools/shell/unshield/log.c
     tools/shell/unshield/md5/md5c.c
 "
-$CC -O2 -Wall -municode -mwindows -Itools/shell/unshield \
-    -o build-shell/shell.exe tools/shell/shell.c tools/shell/extract.c $UNSHIELD \
+$CC -O2 -Wall -municode -mwindows -Itools/shell/unshield -Itools/common \
+    -o build-shell/shell.exe tools/shell/shell.c tools/shell/extract.c tools/shell/joydlg.c $UNSHIELD \
     -Wl,-Bstatic -lz -Wl,-Bdynamic \
-    -lcomctl32 -lcomdlg32 -lshell32 -luser32 -lgdi32 -ladvapi32 -lws2_32 -lgdiplus
+    -ldinput -ldxguid -lcomctl32 -lcomdlg32 -lshell32 -luser32 -lgdi32 -ladvapi32 -lws2_32 -lgdiplus
 echo "built build-shell/shell.exe"

@@ -11,7 +11,9 @@
  */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
+#define DIRECTINPUT_VERSION 0x0500
 #include <windows.h>
+#include <dinput.h>
 #include <ole2.h>
 #include <oleauto.h>
 #include <ocidl.h>
@@ -20,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "joymap.h"
 
 /* IIDs missing from the mingw headers. */
 static const IID IID_IPersistStreamInit_ = {0x7FD52380, 0x4E07, 0x101B,
@@ -418,6 +421,581 @@ static LONG (WINAPI *real_RegOpenKeyExA)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
 static LONG (WINAPI *real_RegCreateKeyExA)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, REGSAM,
                                            LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
 static int (WINAPI *real_MessageBoxA)(HWND, LPCSTR, LPCSTR, UINT);
+static HRESULT (WINAPI *real_DirectInputCreateA)(HINSTANCE, DWORD, LPDIRECTINPUTA *, LPUNKNOWN);
+
+static JoyConfig g_joy_cfg;
+
+/* ------------------------------------------------------------------ */
+/* DirectInput 5.0 joystick wrapper (mapping + device filter + FFB)    */
+/* ------------------------------------------------------------------ */
+typedef struct WrapJoyDevice {
+    IDirectInputDevice2AVtbl *lpVtbl;
+    LONG ref;
+    LPDIRECTINPUTDEVICEA real1;
+    LPDIRECTINPUTDEVICE2A real2;
+} WrapJoyDevice;
+
+static HRESULT STDMETHODCALLTYPE wjd_QueryInterface(IDirectInputDevice2A *iface, REFIID riid, void **ppv)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) ||
+        IsEqualIID(riid, &IID_IDirectInputDeviceA) ||
+        IsEqualIID(riid, &IID_IDirectInputDevice2A)) {
+        InterlockedIncrement(&self->ref);
+        *ppv = self;
+        return S_OK;
+    }
+    return IDirectInputDevice_QueryInterface(self->real1, riid, ppv);
+}
+
+static ULONG STDMETHODCALLTYPE wjd_AddRef(IDirectInputDevice2A *iface)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    return (ULONG)InterlockedIncrement(&self->ref);
+}
+
+static ULONG STDMETHODCALLTYPE wjd_Release(IDirectInputDevice2A *iface)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    LONG r = InterlockedDecrement(&self->ref);
+    if (r == 0) {
+        if (self->real2) IDirectInputDevice2_Release(self->real2);
+        if (self->real1) IDirectInputDevice_Release(self->real1);
+        free(self);
+    }
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_GetCapabilities(IDirectInputDevice2A *iface, LPDIDEVCAPS caps)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    HRESULT hr = IDirectInputDevice_GetCapabilities(self->real1, caps);
+    if (SUCCEEDED(hr) && caps) {
+        LOG("dinput: GetCapabilities flags=0x%08lX axes=%lu btns=%lu (ffb_enabled=%d)\n",
+            (unsigned long)caps->dwFlags, (unsigned long)caps->dwAxes,
+            (unsigned long)caps->dwButtons, g_joy_cfg.ffb_enabled);
+        if (!g_joy_cfg.ffb_enabled) {
+            caps->dwFlags &= ~DIDC_FORCEFEEDBACK;
+        }
+    }
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_EnumObjects(IDirectInputDevice2A *iface, LPDIENUMDEVICEOBJECTSCALLBACKA cb, LPVOID ref, DWORD flags)
+{
+    return IDirectInputDevice_EnumObjects(((WrapJoyDevice *)iface)->real1, cb, ref, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_GetProperty(IDirectInputDevice2A *iface, REFGUID prop, LPDIPROPHEADER hdr)
+{
+    return IDirectInputDevice_GetProperty(((WrapJoyDevice *)iface)->real1, prop, hdr);
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_SetProperty(IDirectInputDevice2A *iface, REFGUID prop, LPCDIPROPHEADER hdr)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    /* We normalize all real axes to [-1000,+1000] with 0 hardware deadzone so
+       separate pedals never get a midpoint deadzone. */
+    if (prop == DIPROP_RANGE || prop == DIPROP_DEADZONE)
+        return DI_OK;
+    if (prop == DIPROP_AUTOCENTER && !g_joy_cfg.ffb_enabled)
+        return DI_OK;
+    return IDirectInputDevice_SetProperty(self->real1, prop, hdr);
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_Acquire(IDirectInputDevice2A *iface)
+{
+    return IDirectInputDevice_Acquire(((WrapJoyDevice *)iface)->real1);
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_Unacquire(IDirectInputDevice2A *iface)
+{
+    return IDirectInputDevice_Unacquire(((WrapJoyDevice *)iface)->real1);
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_GetDeviceState(IDirectInputDevice2A *iface, DWORD cb, LPVOID data)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    DIJOYSTATE raw;
+    HRESULT hr;
+    if (cb != sizeof(DIJOYSTATE) || !data)
+        return IDirectInputDevice_GetDeviceState(self->real1, cb, data);
+
+    memset(&raw, 0, sizeof(raw));
+    hr = IDirectInputDevice_GetDeviceState(self->real1, sizeof(raw), &raw);
+    if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED) {
+        if (SUCCEEDED(IDirectInputDevice_Acquire(self->real1))) {
+            if (self->real2) IDirectInputDevice2_Poll(self->real2);
+            hr = IDirectInputDevice_GetDeviceState(self->real1, sizeof(raw), &raw);
+        }
+    }
+    if (FAILED(hr)) return hr;
+
+    joy_map_state(&g_joy_cfg, &raw, (DIJOYSTATE *)data, NULL);
+    return DI_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_GetDeviceData(IDirectInputDevice2A *iface, DWORD cb, LPDIDEVICEOBJECTDATA dod, LPDWORD inout, DWORD flags)
+{
+    return IDirectInputDevice_GetDeviceData(((WrapJoyDevice *)iface)->real1, cb, dod, inout, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_SetDataFormat(IDirectInputDevice2A *iface, LPCDIDATAFORMAT df)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    HRESULT hr = IDirectInputDevice_SetDataFormat(self->real1, df);
+    if (SUCCEEDED(hr)) {
+        unsigned int mask = joy_normalize_axes(self->real1);
+        LOG("dinput: SetDataFormat ok, normalized axis_mask=0x%02X\n", mask);
+    }
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_SetEventNotification(IDirectInputDevice2A *iface, HANDLE ev)
+{
+    return IDirectInputDevice_SetEventNotification(((WrapJoyDevice *)iface)->real1, ev);
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_SetCooperativeLevel(IDirectInputDevice2A *iface, HWND hwnd, DWORD flags)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    HRESULT hr = IDirectInputDevice_SetCooperativeLevel(self->real1, hwnd, flags);
+    if (FAILED(hr) && !g_joy_cfg.ffb_enabled && (flags & DISCL_EXCLUSIVE)) {
+        DWORD fallback = (flags & ~DISCL_EXCLUSIVE) | DISCL_NONEXCLUSIVE;
+        LOG("dinput: SetCooperativeLevel(exclusive) failed %08lX, retrying non-exclusive\n", (unsigned long)hr);
+        hr = IDirectInputDevice_SetCooperativeLevel(self->real1, hwnd, fallback);
+    }
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_GetObjectInfo(IDirectInputDevice2A *iface, LPDIDEVICEOBJECTINSTANCEA oi, DWORD obj, DWORD how)
+{
+    return IDirectInputDevice_GetObjectInfo(((WrapJoyDevice *)iface)->real1, oi, obj, how);
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_GetDeviceInfo(IDirectInputDevice2A *iface, LPDIDEVICEINSTANCEA di)
+{
+    return IDirectInputDevice_GetDeviceInfo(((WrapJoyDevice *)iface)->real1, di);
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_RunControlPanel(IDirectInputDevice2A *iface, HWND owner, DWORD flags)
+{
+    return IDirectInputDevice_RunControlPanel(((WrapJoyDevice *)iface)->real1, owner, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_Initialize(IDirectInputDevice2A *iface, HINSTANCE inst, DWORD ver, REFGUID guid)
+{
+    return IDirectInputDevice_Initialize(((WrapJoyDevice *)iface)->real1, inst, ver, guid);
+}
+
+/* ------------------------------------------------------------------ */
+/* DirectInput 5.0 effect wrapper (optional FFB direction inversion)   */
+/* ------------------------------------------------------------------ */
+typedef struct WrapJoyEffect {
+    IDirectInputEffectVtbl *lpVtbl;
+    LONG ref;
+    LPDIRECTINPUTEFFECT real;
+    DWORD coord_flags;
+    BOOL is_const_force;
+} WrapJoyEffect;
+
+static void invert_dieffect(const DIEFFECT *src, DWORD params_flags, DWORD fallback_coord,
+                            BOOL is_const_force, DIEFFECT *dst, LONG dirs[8], DICONSTANTFORCE *cf)
+{
+    DWORD coord;
+    *dst = *src;
+    coord = src->dwFlags & (DIEFF_POLAR | DIEFF_CARTESIAN | DIEFF_SPHERICAL);
+    if (!coord) coord = fallback_coord;
+
+    if (src->rglDirection && src->cAxes > 0 && (params_flags == 0 || (params_flags & DIEP_DIRECTION))) {
+        DWORD i, n = src->cAxes < 8 ? src->cAxes : 8;
+        for (i = 0; i < n; i++) dirs[i] = src->rglDirection[i];
+        if (coord & (DIEFF_POLAR | DIEFF_SPHERICAL)) {
+            LONG ang = dirs[0] % 36000;
+            if (ang < 0) ang += 36000;
+            dirs[0] = (ang + 18000) % 36000;
+        } else if (coord & DIEFF_CARTESIAN) {
+            for (i = 0; i < n; i++) dirs[i] = -dirs[i];
+        }
+        dst->rglDirection = dirs;
+    }
+
+    if (is_const_force && (coord & DIEFF_CARTESIAN) &&
+        src->lpvTypeSpecificParams && src->cbTypeSpecificParams == sizeof(DICONSTANTFORCE) &&
+        (params_flags == 0 || (params_flags & DIEP_TYPESPECIFICPARAMS))) {
+        BOOL all_zero = TRUE;
+        if (src->rglDirection && src->cAxes > 0) {
+            DWORD i;
+            for (i = 0; i < src->cAxes && i < 8; i++)
+                if (src->rglDirection[i] != 0) all_zero = FALSE;
+        }
+        if (all_zero) {
+            *cf = *(const DICONSTANTFORCE *)src->lpvTypeSpecificParams;
+            cf->lMagnitude = -cf->lMagnitude;
+            dst->lpvTypeSpecificParams = cf;
+        }
+    }
+}
+
+static HRESULT STDMETHODCALLTYPE wje_QueryInterface(IDirectInputEffect *iface, REFIID riid, void **ppv)
+{
+    WrapJoyEffect *self = (WrapJoyEffect *)iface;
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDirectInputEffect)) {
+        InterlockedIncrement(&self->ref);
+        *ppv = self;
+        return S_OK;
+    }
+    return IDirectInputEffect_QueryInterface(self->real, riid, ppv);
+}
+
+static ULONG STDMETHODCALLTYPE wje_AddRef(IDirectInputEffect *iface)
+{
+    return (ULONG)InterlockedIncrement(&((WrapJoyEffect *)iface)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE wje_Release(IDirectInputEffect *iface)
+{
+    WrapJoyEffect *self = (WrapJoyEffect *)iface;
+    LONG r = InterlockedDecrement(&self->ref);
+    if (r == 0) {
+        if (self->real) IDirectInputEffect_Release(self->real);
+        free(self);
+    }
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE wje_Initialize(IDirectInputEffect *iface, HINSTANCE inst, DWORD ver, REFGUID guid)
+{
+    return IDirectInputEffect_Initialize(((WrapJoyEffect *)iface)->real, inst, ver, guid);
+}
+
+static HRESULT STDMETHODCALLTYPE wje_GetEffectGuid(IDirectInputEffect *iface, LPGUID guid)
+{
+    return IDirectInputEffect_GetEffectGuid(((WrapJoyEffect *)iface)->real, guid);
+}
+
+static HRESULT STDMETHODCALLTYPE wje_GetParameters(IDirectInputEffect *iface, LPDIEFFECT eff, DWORD flags)
+{
+    return IDirectInputEffect_GetParameters(((WrapJoyEffect *)iface)->real, eff, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE wje_SetParameters(IDirectInputEffect *iface, LPCDIEFFECT eff, DWORD flags)
+{
+    WrapJoyEffect *self = (WrapJoyEffect *)iface;
+    if (eff && g_joy_cfg.ffb_invert) {
+        DIEFFECT copy;
+        LONG dirs[8];
+        DICONSTANTFORCE cf;
+        DWORD coord = eff->dwFlags & (DIEFF_POLAR | DIEFF_CARTESIAN | DIEFF_SPHERICAL);
+        if (coord) self->coord_flags = coord;
+        invert_dieffect(eff, flags, self->coord_flags, self->is_const_force, &copy, dirs, &cf);
+        return IDirectInputEffect_SetParameters(self->real, &copy, flags);
+    }
+    return IDirectInputEffect_SetParameters(self->real, eff, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE wje_Start(IDirectInputEffect *iface, DWORD iter, DWORD flags)
+{
+    return IDirectInputEffect_Start(((WrapJoyEffect *)iface)->real, iter, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE wje_Stop(IDirectInputEffect *iface)
+{
+    return IDirectInputEffect_Stop(((WrapJoyEffect *)iface)->real);
+}
+
+static HRESULT STDMETHODCALLTYPE wje_GetEffectStatus(IDirectInputEffect *iface, LPDWORD status)
+{
+    return IDirectInputEffect_GetEffectStatus(((WrapJoyEffect *)iface)->real, status);
+}
+
+static HRESULT STDMETHODCALLTYPE wje_Download(IDirectInputEffect *iface)
+{
+    return IDirectInputEffect_Download(((WrapJoyEffect *)iface)->real);
+}
+
+static HRESULT STDMETHODCALLTYPE wje_Unload(IDirectInputEffect *iface)
+{
+    return IDirectInputEffect_Unload(((WrapJoyEffect *)iface)->real);
+}
+
+static HRESULT STDMETHODCALLTYPE wje_Escape(IDirectInputEffect *iface, LPDIEFFESCAPE esc)
+{
+    return IDirectInputEffect_Escape(((WrapJoyEffect *)iface)->real, esc);
+}
+
+static IDirectInputEffectVtbl wrap_joy_effect_vtbl = {
+    wje_QueryInterface, wje_AddRef, wje_Release,
+    wje_Initialize, wje_GetEffectGuid, wje_GetParameters, wje_SetParameters,
+    wje_Start, wje_Stop, wje_GetEffectStatus, wje_Download, wje_Unload, wje_Escape
+};
+
+static HRESULT STDMETHODCALLTYPE wjd_CreateEffect(IDirectInputDevice2A *iface, REFGUID guid, LPCDIEFFECT eff, LPDIRECTINPUTEFFECT *out, LPUNKNOWN outer)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    LPDIRECTINPUTEFFECT real_eff = NULL;
+    DIEFFECT copy;
+    LONG dirs[8];
+    DICONSTANTFORCE cf;
+    LPCDIEFFECT use_eff = eff;
+    BOOL is_cf = guid && IsEqualGUID(guid, &GUID_ConstantForce);
+    HRESULT hr;
+    if (!self->real2) return E_NOINTERFACE;
+    if (eff && g_joy_cfg.ffb_invert) {
+        invert_dieffect(eff, 0, eff->dwFlags & (DIEFF_POLAR | DIEFF_CARTESIAN | DIEFF_SPHERICAL),
+                        is_cf, &copy, dirs, &cf);
+        use_eff = &copy;
+    }
+    hr = IDirectInputDevice2_CreateEffect(self->real2, guid, use_eff, &real_eff, outer);
+    LOG("dinput: CreateEffect(invert=%d) -> %08lX\n", g_joy_cfg.ffb_invert, (unsigned long)hr);
+    if (FAILED(hr) || !real_eff || !out) {
+        if (out) *out = real_eff;
+        return hr;
+    }
+    if (g_joy_cfg.ffb_invert) {
+        WrapJoyEffect *we = (WrapJoyEffect *)calloc(1, sizeof(*we));
+        if (we) {
+            we->lpVtbl = &wrap_joy_effect_vtbl;
+            we->ref = 1;
+            we->real = real_eff;
+            we->coord_flags = eff ? (eff->dwFlags & (DIEFF_POLAR | DIEFF_CARTESIAN | DIEFF_SPHERICAL)) : 0;
+            we->is_const_force = is_cf;
+            *out = (LPDIRECTINPUTEFFECT)we;
+            return hr;
+        }
+    }
+    *out = real_eff;
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_EnumEffects(IDirectInputDevice2A *iface, LPDIENUMEFFECTSCALLBACKA cb, LPVOID ref, DWORD type)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    return self->real2 ? IDirectInputDevice2_EnumEffects(self->real2, cb, ref, type) : E_NOINTERFACE;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_GetEffectInfo(IDirectInputDevice2A *iface, LPDIEFFECTINFOA ei, REFGUID guid)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    return self->real2 ? IDirectInputDevice2_GetEffectInfo(self->real2, ei, guid) : E_NOINTERFACE;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_GetForceFeedbackState(IDirectInputDevice2A *iface, LPDWORD out)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    return self->real2 ? IDirectInputDevice2_GetForceFeedbackState(self->real2, out) : E_NOINTERFACE;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_SendForceFeedbackCommand(IDirectInputDevice2A *iface, DWORD flags)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    return self->real2 ? IDirectInputDevice2_SendForceFeedbackCommand(self->real2, flags) : E_NOINTERFACE;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_EnumCreatedEffectObjects(IDirectInputDevice2A *iface, LPDIENUMCREATEDEFFECTOBJECTSCALLBACK cb, LPVOID ref, DWORD fl)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    return self->real2 ? IDirectInputDevice2_EnumCreatedEffectObjects(self->real2, cb, ref, fl) : E_NOINTERFACE;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_Escape(IDirectInputDevice2A *iface, LPDIEFFESCAPE esc)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    return self->real2 ? IDirectInputDevice2_Escape(self->real2, esc) : E_NOINTERFACE;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_Poll(IDirectInputDevice2A *iface)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    return self->real2 ? IDirectInputDevice2_Poll(self->real2) : DI_NOEFFECT;
+}
+
+static HRESULT STDMETHODCALLTYPE wjd_SendDeviceData(IDirectInputDevice2A *iface, DWORD cb, LPCDIDEVICEOBJECTDATA dod, LPDWORD inout, DWORD fl)
+{
+    WrapJoyDevice *self = (WrapJoyDevice *)iface;
+    return self->real2 ? IDirectInputDevice2_SendDeviceData(self->real2, cb, dod, inout, fl) : E_NOINTERFACE;
+}
+
+static IDirectInputDevice2AVtbl wrap_joy_device_vtbl = {
+    wjd_QueryInterface, wjd_AddRef, wjd_Release,
+    wjd_GetCapabilities, wjd_EnumObjects, wjd_GetProperty, wjd_SetProperty,
+    wjd_Acquire, wjd_Unacquire, wjd_GetDeviceState, wjd_GetDeviceData,
+    wjd_SetDataFormat, wjd_SetEventNotification, wjd_SetCooperativeLevel,
+    wjd_GetObjectInfo, wjd_GetDeviceInfo, wjd_RunControlPanel, wjd_Initialize,
+    wjd_CreateEffect, wjd_EnumEffects, wjd_GetEffectInfo,
+    wjd_GetForceFeedbackState, wjd_SendForceFeedbackCommand,
+    wjd_EnumCreatedEffectObjects, wjd_Escape, wjd_Poll, wjd_SendDeviceData
+};
+
+typedef struct WrapDI {
+    IDirectInputAVtbl *lpVtbl;
+    LONG ref;
+    LPDIRECTINPUTA real;
+} WrapDI;
+
+static HRESULT STDMETHODCALLTYPE wdi_QueryInterface(IDirectInputA *iface, REFIID riid, void **ppv)
+{
+    WrapDI *self = (WrapDI *)iface;
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDirectInputA)) {
+        InterlockedIncrement(&self->ref);
+        *ppv = self;
+        return S_OK;
+    }
+    return IDirectInput_QueryInterface(self->real, riid, ppv);
+}
+
+static ULONG STDMETHODCALLTYPE wdi_AddRef(IDirectInputA *iface)
+{
+    return (ULONG)InterlockedIncrement(&((WrapDI *)iface)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE wdi_Release(IDirectInputA *iface)
+{
+    WrapDI *self = (WrapDI *)iface;
+    LONG r = InterlockedDecrement(&self->ref);
+    if (r == 0) {
+        if (self->real) IDirectInput_Release(self->real);
+        free(self);
+    }
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE wdi_CreateDevice(IDirectInputA *iface, REFGUID guid, LPDIRECTINPUTDEVICEA *out, LPUNKNOWN outer)
+{
+    WrapDI *self = (WrapDI *)iface;
+    LPDIRECTINPUTDEVICEA real_dev = NULL;
+    WrapJoyDevice *wrap;
+    HRESULT hr;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    hr = IDirectInput_CreateDevice(self->real, guid, &real_dev, outer);
+    if (FAILED(hr) || !real_dev) return hr;
+    if (IsEqualGUID(guid, &GUID_SysKeyboard) || IsEqualGUID(guid, &GUID_SysMouse)) {
+        *out = real_dev;
+        return hr;
+    }
+    wrap = (WrapJoyDevice *)calloc(1, sizeof(*wrap));
+    if (!wrap) {
+        IDirectInputDevice_Release(real_dev);
+        return E_OUTOFMEMORY;
+    }
+    wrap->lpVtbl = &wrap_joy_device_vtbl;
+    wrap->ref = 1;
+    wrap->real1 = real_dev;
+    IDirectInputDevice_QueryInterface(real_dev, &IID_IDirectInputDevice2A, (void **)&wrap->real2);
+    *out = (LPDIRECTINPUTDEVICEA)wrap;
+    return DI_OK;
+}
+
+typedef struct JoyPickCtx {
+    DIDEVICEINSTANCEA best;
+    int best_rank; /* 0=none, 1=first(auto), 2=product name match, 3=instance GUID match */
+} JoyPickCtx;
+
+static BOOL CALLBACK pick_joy_cb(LPCDIDEVICEINSTANCEA ddi, LPVOID pvRef)
+{
+    JoyPickCtx *ctx = (JoyPickCtx *)pvRef;
+    char gs[64];
+    joy_guid_to_str(&ddi->guidInstance, gs, sizeof(gs));
+    LOG("dinput: found device '%s' {%s}\n", ddi->tszProductName, gs);
+
+    if (g_joy_cfg.has_device) {
+        if (joy_guid_equal(&ddi->guidInstance, &g_joy_cfg.device_guid)) {
+            ctx->best = *ddi;
+            ctx->best_rank = 3;
+            return DIENUM_STOP;
+        }
+        if (ctx->best_rank < 2 && g_joy_cfg.device_name[0] &&
+            _stricmp(ddi->tszProductName, g_joy_cfg.device_name) == 0) {
+            ctx->best = *ddi;
+            ctx->best_rank = 2;
+        }
+    } else {
+        if (ctx->best_rank < 1) {
+            ctx->best = *ddi;
+            ctx->best_rank = 1;
+            return DIENUM_STOP;
+        }
+    }
+    return DIENUM_CONTINUE;
+}
+
+static HRESULT STDMETHODCALLTYPE wdi_EnumDevices(IDirectInputA *iface, DWORD dev_type, LPDIENUMDEVICESCALLBACKA cb, LPVOID ref, DWORD flags)
+{
+    WrapDI *self = (WrapDI *)iface;
+    JoyPickCtx ctx;
+    HRESULT hr;
+    if ((dev_type & 0xFF) != DIDEVTYPE_JOYSTICK || !cb)
+        return IDirectInput_EnumDevices(self->real, dev_type, cb, ref, flags);
+
+    memset(&ctx, 0, sizeof(ctx));
+    hr = IDirectInput_EnumDevices(self->real, dev_type, pick_joy_cb, &ctx, flags);
+    if (FAILED(hr)) return hr;
+    if (ctx.best_rank > 0) {
+        LOG("dinput: selected '%s' (rank=%d, steer=%s inv=%d dz=%d, thr=%d/%d, brk=%d/%d, ffb=%d)\n",
+            ctx.best.tszProductName, ctx.best_rank,
+            joy_axis_name_a(g_joy_cfg.steer_axis), g_joy_cfg.steer_invert, g_joy_cfg.steer_deadzone,
+            g_joy_cfg.throttle.type, g_joy_cfg.throttle.index,
+            g_joy_cfg.brake.type, g_joy_cfg.brake.index,
+            g_joy_cfg.ffb_enabled);
+        cb(&ctx.best, ref);
+    } else {
+        LOG("dinput: no matching joystick connected\n");
+    }
+    return DI_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE wdi_GetDeviceStatus(IDirectInputA *iface, REFGUID guid)
+{
+    return IDirectInput_GetDeviceStatus(((WrapDI *)iface)->real, guid);
+}
+
+static HRESULT STDMETHODCALLTYPE wdi_RunControlPanel(IDirectInputA *iface, HWND owner, DWORD flags)
+{
+    return IDirectInput_RunControlPanel(((WrapDI *)iface)->real, owner, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE wdi_Initialize(IDirectInputA *iface, HINSTANCE inst, DWORD ver)
+{
+    return IDirectInput_Initialize(((WrapDI *)iface)->real, inst, ver);
+}
+
+static IDirectInputAVtbl wrap_di_vtbl = {
+    wdi_QueryInterface, wdi_AddRef, wdi_Release,
+    wdi_CreateDevice, wdi_EnumDevices, wdi_GetDeviceStatus,
+    wdi_RunControlPanel, wdi_Initialize
+};
+
+static HRESULT WINAPI hook_DirectInputCreateA(HINSTANCE inst, DWORD ver, LPDIRECTINPUTA *out, LPUNKNOWN outer)
+{
+    LPDIRECTINPUTA real_di = NULL;
+    WrapDI *wrap;
+    HRESULT hr;
+    if (!real_DirectInputCreateA) return E_FAIL;
+    hr = real_DirectInputCreateA(inst, ver, &real_di, outer);
+    LOG("dinput: DirectInputCreateA(ver=0x%04lX) -> %08lX\n", (unsigned long)ver, (unsigned long)hr);
+    if (FAILED(hr) || !real_di || !out) {
+        if (out) *out = real_di;
+        return hr;
+    }
+    if (ver < 0x0500) {
+        *out = real_di;
+        return hr;
+    }
+    wrap = (WrapDI *)calloc(1, sizeof(*wrap));
+    if (!wrap) {
+        *out = real_di;
+        return hr;
+    }
+    wrap->lpVtbl = &wrap_di_vtbl;
+    wrap->ref = 1;
+    wrap->real = real_di;
+    *out = (LPDIRECTINPUTA)wrap;
+    return DI_OK;
+}
 
 static BOOL is_eacom_key(HKEY root, LPCSTR sub)
 {
@@ -490,12 +1068,16 @@ static void hook_import(HMODULE mod, const char *dll, const char *func, void *ho
 static void install_hooks(HMODULE mod)
 {
     HMODULE advapi = GetModuleHandleA("advapi32.dll"), user = GetModuleHandleA("user32.dll");
+    HMODULE dinput = GetModuleHandleA("dinput.dll");
     real_RegOpenKeyExA = (void *)GetProcAddress(advapi, "RegOpenKeyExA");
     real_RegCreateKeyExA = (void *)GetProcAddress(advapi, "RegCreateKeyExA");
     real_MessageBoxA = (void *)GetProcAddress(user, "MessageBoxA");
+    real_DirectInputCreateA = dinput ? (void *)GetProcAddress(dinput, "DirectInputCreateA") : NULL;
     hook_import(mod, "ADVAPI32.dll", "RegOpenKeyExA", hook_RegOpenKeyExA);
     hook_import(mod, "ADVAPI32.dll", "RegCreateKeyExA", hook_RegCreateKeyExA);
     hook_import(mod, "USER32.dll", "MessageBoxA", hook_MessageBoxA);
+    if (real_DirectInputCreateA)
+        hook_import(mod, "DINPUT.dll", "DirectInputCreateA", hook_DirectInputCreateA);
 }
 
 /* ------------------------------------------------------------------ */
@@ -534,10 +1116,12 @@ int main(int argc, char **argv)
     int width = 640, height = 480;
     const char *dll_path = NULL;
     const char *params_path = NULL;
+    const char *joy_config_path = NULL;
     const char *title = "NASCAR Web Racing";
     int i;
 
     g_log = fopen("host.log", "w");
+    joy_config_defaults(&g_joy_cfg);
     LOG("host: original eanascrx.dll ActiveX container\n");
     LOG("host: command line:");
     for (i = 0; i < argc; i++) LOG(" %s", argv[i]);
@@ -546,6 +1130,7 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dll") == 0 && i + 1 < argc) dll_path = argv[++i];
         else if (strcmp(argv[i], "--params") == 0 && i + 1 < argc) params_path = argv[++i];
+        else if (strcmp(argv[i], "--joy-config") == 0 && i + 1 < argc) joy_config_path = argv[++i];
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) width = atoi(argv[++i]);
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) height = atoi(argv[++i]);
         else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) title = argv[++i];
@@ -554,6 +1139,15 @@ int main(int argc, char **argv)
     }
     if (!dll_path) dll_path = "eanascrx.dll";
     if (params_path) load_params(params_path);
+    if (joy_config_path) {
+        WCHAR wini[MAX_PATH];
+        if (MultiByteToWideChar(CP_ACP, 0, joy_config_path, -1, wini, MAX_PATH)) {
+            joy_load_ini_w(wini, &g_joy_cfg);
+            LOG("host: loaded joy config from %s (has_device=%d name='%s' steer=%s ffb=%d)\n",
+                joy_config_path, g_joy_cfg.has_device, g_joy_cfg.device_name,
+                joy_axis_name_a(g_joy_cfg.steer_axis), g_joy_cfg.ffb_enabled);
+        }
+    }
 
     {
         const WCHAR *w = param_lookup(L"WIDTH");
