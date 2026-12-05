@@ -105,7 +105,7 @@ static inline void joy_config_defaults(JoyConfig *cfg)
     cfg->has_device = 0;
     cfg->steer_axis = JOY_AXIS_X;
     cfg->steer_invert = 0;
-    cfg->steer_deadzone = 5;
+    cfg->steer_deadzone = 0;
     /* Original eanascrx.dll behavior: Y- is gas, Y+ is brake, Buttons 1-4. */
     cfg->throttle.type = JOY_SRC_AXIS_NEG;
     cfg->throttle.index = JOY_AXIS_Y;
@@ -398,7 +398,7 @@ static inline void joy_load_ini_w(const WCHAR *ini_path, JoyConfig *cfg)
     cfg->steer_axis = (int)GetPrivateProfileIntW(L"joystick", L"steer_axis", JOY_AXIS_X, ini_path);
     if (cfg->steer_axis < JOY_AXIS_NONE || cfg->steer_axis >= JOY_AXIS_COUNT) cfg->steer_axis = JOY_AXIS_X;
     cfg->steer_invert = (int)GetPrivateProfileIntW(L"joystick", L"steer_invert", 0, ini_path) ? 1 : 0;
-    cfg->steer_deadzone = (int)GetPrivateProfileIntW(L"joystick", L"steer_deadzone", 5, ini_path);
+    cfg->steer_deadzone = (int)GetPrivateProfileIntW(L"joystick", L"steer_deadzone", 0, ini_path);
     if (cfg->steer_deadzone < 0) cfg->steer_deadzone = 0;
     if (cfg->steer_deadzone > 30) cfg->steer_deadzone = 30;
 

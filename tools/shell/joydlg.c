@@ -811,7 +811,7 @@ static void create_joy_controls(JoyDlg *d)
     }
     y = 266 + JOY_ROWS * 28 + 4;
     add_ctrl(d, WC_STATICW, L"Steering deadzone:", SS_RIGHT, 12, y + 3, 108, 20, -1);
-    add_ctrl(d, WC_EDITW, L"5", ES_NUMBER | WS_TABSTOP, 128, y, 44, 22, ID_J_DEADZONE);
+    add_ctrl(d, WC_EDITW, L"0", ES_NUMBER | WS_TABSTOP, 128, y, 44, 22, ID_J_DEADZONE);
     spin = add_ctrl(d, UPDOWN_CLASSW, L"", UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS,
                     0, 0, 0, 0, ID_J_DEADZONE_SPIN);
     SendMessageW(spin, UDM_SETBUDDY, (WPARAM)GetDlgItem(d->hwnd, ID_J_DEADZONE), 0);
