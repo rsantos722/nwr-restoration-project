@@ -138,6 +138,10 @@ static int g_car_order[MAX_CARS];           /* car ids in combo-box order */
 static int g_car_count;
 static BOOL g_ui_ready, g_racing;
 
+/* File menu */
+#define IDM_REINSTALL 40001
+#define IDM_EXIT 40002
+
 static SOCKET g_udp = INVALID_SOCKET, g_tx = INVALID_SOCKET, g_listen = INVALID_SOCKET, g_peer = INVALID_SOCKET;
 static int g_role, g_room_port, g_welcomed;
 static DWORD g_my_id;
@@ -233,14 +237,38 @@ static BOOL game_files_present(void)
            GetFileAttributesW(drv) != INVALID_FILE_ATTRIBUTES;
 }
 
+/* Ask for the disc and extract it over g_unpacked. Returns 1 on success,
+   0 if the user cancelled the file picker, -1 if extraction failed. */
+static int extract_from_disc(HWND owner)
+{
+    OPENFILENAMEW ofn;
+    WCHAR file[MAX_PATH] = L"", err[256] = L"";
+    HCURSOR prev;
+    int ok;
+
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"Disc Images & Cabinets (*.bin;*.cue;*.iso;*.cab)\0*.bin;*.cue;*.iso;*.cab\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Select EA Sports Online Demo Disc (.bin/.cue/.iso or data1.cab)";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return 0;
+
+    prev = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+    ok = extract_nwr_disc(file, g_unpacked, err, 256);
+    SetCursor(prev);
+    if (ok) return 1;
+    MessageBoxW(owner, err[0] ? err : L"Could not extract game files.",
+                L"NWR 2000 Restoration - Extraction Failed", MB_OK | MB_ICONERROR);
+    return -1;
+}
+
 static BOOL ensure_game_files(void)
 {
     if (game_files_present()) return TRUE;
     for (;;) {
-        OPENFILENAMEW ofn;
-        WCHAR file[MAX_PATH] = L"", err[256] = L"";
-        HCURSOR prev;
-        int ok;
         if (MessageBoxW(NULL,
                 L"Game files were not found.\n\n"
                 L"Select your EA Sports Online Demo Disc image (.bin, .cue, or .iso) "
@@ -249,23 +277,24 @@ static BOOL ensure_game_files(void)
                 L"NWR 2000 Restoration - First-Time Setup",
                 MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
             return FALSE;
-
-        memset(&ofn, 0, sizeof(ofn));
-        ofn.lStructSize = sizeof(ofn);
-        ofn.lpstrFilter = L"Disc Images & Cabinets (*.bin;*.cue;*.iso;*.cab)\0*.bin;*.cue;*.iso;*.cab\0All Files (*.*)\0*.*\0";
-        ofn.lpstrFile = file;
-        ofn.nMaxFile = MAX_PATH;
-        ofn.lpstrTitle = L"Select EA Sports Online Demo Disc (.bin/.cue/.iso or data1.cab)";
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-        if (!GetOpenFileNameW(&ofn)) return FALSE;
-
-        prev = SetCursor(LoadCursorW(NULL, IDC_WAIT));
-        ok = extract_nwr_disc(file, g_unpacked, err, 256);
-        SetCursor(prev);
-        if (ok) return TRUE;
-        MessageBoxW(NULL, err[0] ? err : L"Could not extract game files.",
-                    L"NWR 2000 Restoration - Extraction Failed", MB_OK | MB_ICONERROR);
+        switch (extract_from_disc(NULL)) {
+        case 1: return TRUE;
+        case 0: return FALSE;
+        }
     }
+}
+
+/* Optional window icons that setup extracts from the disc (see extract.c). */
+static void set_window_icon(HWND hwnd, const WCHAR *name)
+{
+    WCHAR path[MAX_PATH], rel[64];
+    HICON big, small;
+    _snwprintf(rel, 64, L"icons\\%ls", name);
+    join_path(path, g_unpacked, rel);
+    big = LoadImageW(NULL, path, IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_LOADFROMFILE);
+    small = LoadImageW(NULL, path, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE);
+    if (big) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)big);
+    if (small) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small);
 }
 
 static int ini_int(const WCHAR *key, int def)
@@ -817,7 +846,7 @@ static BOOL start_race(int mode, const char *hostip)
 {
     static const WCHAR *sessions[] = {L"single", L"host", L"join"};
     WCHAR game_dll[MAX_PATH], session[MAX_PATH], params[MAX_PATH];
-    WCHAR cmd[4 * MAX_PATH];
+    WCHAR cmd[6 * MAX_PATH], icon[MAX_PATH];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     HANDLE thread;
@@ -835,9 +864,11 @@ static BOOL start_race(int mode, const char *hostip)
     if (!prepare_roster(mode)) { set_status(L"Could not write the driver roster (data\\drivers.bin)."); return FALSE; }
     if (!prepare_registry(g_host_exe)) { set_status(L"Could not write the registry settings."); return FALSE; }
 
-    _snwprintf(cmd, 4 * MAX_PATH,
-               L"\"%ls\" --dll \"%ls\" --params \"%ls\" --joy-config \"%ls\" --launcher-pid %lu --title \"NWR 2000 Restoration\"",
-               g_host_exe, game_dll, params, g_ini, (unsigned long)GetCurrentProcessId());
+    join_path(icon, g_unpacked, L"icons\\easports.ico");
+    _snwprintf(cmd, 6 * MAX_PATH,
+               L"\"%ls\" --dll \"%ls\" --params \"%ls\" --joy-config \"%ls\" --launcher-pid %lu --title \"NWR 2000 Restoration\" --icon \"%ls\"",
+               g_host_exe, game_dll, params, g_ini, (unsigned long)GetCurrentProcessId(), icon);
+    cmd[6 * MAX_PATH - 1] = 0;
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
     if (!CreateProcessW(g_host_exe, cmd, NULL, NULL, FALSE, 0, NULL, session, &si, &pi)) {
@@ -909,6 +940,7 @@ static void update_ui(void)
     BOOL anyone_racing = (g_players[0].flags | g_players[1].flags) & PF_INGAME;
     int i;
     for (i = ID_NAME; i <= ID_LEAVE; i++) EnableWindow(item(i), !g_racing);
+    EnableMenuItem(GetMenu(g_main), IDM_REINSTALL, MF_BYCOMMAND | (g_racing ? MF_GRAYED : MF_ENABLED));
     EnableWindow(item(ID_NAME), !g_racing && g_role == ROLE_NONE);
     EnableWindow(item(ID_INPUT_CFG), !g_racing && combo_sel(ID_INPUT) == 1);
     /* The host's race settings apply to everyone. */
@@ -1872,10 +1904,30 @@ static void race_done(void)
 /* ------------------------------------------------------------------ */
 /* main window                                                         */
 /* ------------------------------------------------------------------ */
+/* File > Reinstall: re-extract over the existing files. Repairs a broken
+   install and picks up anything newer builds extract (e.g. window icons). */
+static void reinstall_game_files(void)
+{
+    if (MessageBoxW(g_main,
+            L"Extract the game files from your EA Sports Online Demo Disc again?\n\n"
+            L"This overwrites the files in the unpacked folder with fresh copies from the disc. "
+            L"Your launcher settings are kept.",
+            L"NWR 2000 Restoration - Reinstall Game Files",
+            MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+        return;
+    if (extract_from_disc(g_main) != 1) return;
+    set_window_icon(g_main, L"eacom.ico");
+    set_status(L"Game files reinstalled.");
+    MessageBoxW(g_main, L"Game files were reinstalled from the disc.",
+                L"NWR 2000 Restoration - Reinstall Game Files", MB_OK | MB_ICONINFORMATION);
+}
+
 static void on_command(int id, int code)
 {
     if (g_racing) return;
     switch (id) {
+    case IDM_REINSTALL: reinstall_game_files(); break;
+    case IDM_EXIT: PostMessageW(g_main, WM_CLOSE, 0, 0); break;
     case ID_TRACK: case ID_FIELD:
         if (code == CBN_SELCHANGE) race_settings_changed();
         break;
@@ -1978,6 +2030,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     NONCLIENTMETRICSW ncm;
     WNDCLASSW wc;
     WSADATA wsa;
+    HMENU menu, file_menu;
     RECT wr = {0, 0, 864, 504};
     MSG m;
     (void)prev; (void)cmdline;
@@ -2002,10 +2055,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
     wc.lpszClassName = L"NWRShell";
     RegisterClassW(&wc);
-    AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
+    menu = CreateMenu();
+    file_menu = CreatePopupMenu();
+    AppendMenuW(file_menu, MF_STRING, IDM_REINSTALL, L"&Reinstall game files...");
+    AppendMenuW(file_menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(file_menu, MF_STRING, IDM_EXIT, L"E&xit");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)file_menu, L"&File");
+    AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, TRUE);
     g_main = CreateWindowW(L"NWRShell", L"NWR 2000 Restoration " NWR_VERSION, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                            CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
-                           NULL, NULL, inst, NULL);
+                           NULL, menu, inst, NULL);
+    set_window_icon(g_main, L"eacom.ico");
     create_controls(load_icons());
     show_room(FALSE);
     update_ui();

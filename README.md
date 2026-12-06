@@ -17,6 +17,8 @@ See [docs/original.md](docs/original.md) for reverse-engineering notes on the or
 1. Download and extract the [latest release](https://github.com/rsantos722/nwr-restoration-project/releases) zip.
 2. Run `shell.exe`. On first launch, select your EA Sports Online Demo Disc image (`.bin`, `.cue`, or `.iso`) or `data1.cab` from a mounted disc to extract the game files once.
 
+To update, replace `shell.exe` and `host.exe` with the new ones; your extracted files and settings are kept. **File → Reinstall game files...** extracts the disc again, which repairs a damaged install and adds files that newer versions extract (such as the original EA window icons).
+
 Windows may show a **SmartScreen** warning on first run because the binaries are unsigned (**More info → Run anyway**), and a **Windows Defender Firewall** prompt because the launcher listens for LAN games/rooms (UDP 28100, TCP 28101) and the game engine opens UDP 10000 for peer-to-peer racing. No administrator privileges are required.
 
 ### Multiplayer

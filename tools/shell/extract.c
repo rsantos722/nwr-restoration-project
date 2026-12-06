@@ -211,6 +211,8 @@ static void sanitize_relpath(char *s)
     }
 }
 
+static void extract_icons(Unshield *u, const char *out_root);
+
 static int run_libunshield(const wchar_t *cab_dir, const wchar_t *out_dir, wchar_t *err, int err_cap)
 {
     wchar_t wcab[MAX_PATH];
@@ -263,12 +265,83 @@ static int run_libunshield(const wchar_t *cab_dir, const wchar_t *out_dir, wchar
             if (unshield_file_save(u, idx, file_full)) saved++;
         }
     }
+    if (saved) extract_icons(u, out_root);
     unshield_close(u);
     if (saved == 0) {
         set_err(err, err_cap, L"No NASCAR Web Racing files found in that cabinet.");
         return 0;
     }
     return 1;
+}
+
+/* Rebuild a standalone .ico from the first RT_GROUP_ICON in a PE file. */
+static BOOL CALLBACK first_group_icon(HMODULE m, LPCWSTR type, LPWSTR name, LONG_PTR out)
+{
+    (void)m; (void)type;
+    *(LPCWSTR *)out = IS_INTRESOURCE(name) ? name : NULL;
+    return IS_INTRESOURCE(name) ? FALSE : TRUE;
+}
+
+static int pe_icon_to_ico(const char *pe_path, const char *ico_path)
+{
+    HMODULE m = LoadLibraryExA(pe_path, NULL, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    LPCWSTR gid = NULL;
+    HRSRC r;
+    const uint8_t *grp;
+    int i, n, ok = 0;
+    DWORD offset;
+    FILE *f;
+    if (!m) return 0;
+    EnumResourceNamesW(m, (LPCWSTR)RT_GROUP_ICON, first_group_icon, (LONG_PTR)&gid);
+    if (!gid || !(r = FindResourceW(m, gid, (LPCWSTR)RT_GROUP_ICON)) || SizeofResource(m, r) < 6) goto done;
+    grp = LockResource(LoadResource(m, r));
+    n = grp[4] | grp[5] << 8;
+    if (!n || SizeofResource(m, r) < (DWORD)(6 + 14 * n) || !(f = fopen(ico_path, "wb"))) goto done;
+    fwrite(grp, 1, 6, f); /* ICONDIR header is identical */
+    offset = 6 + 16 * n;
+    for (i = 0; i < n; i++) {
+        const uint8_t *e = grp + 6 + 14 * i;
+        fwrite(e, 1, 12, f);          /* width..bytes-in-res */
+        fwrite(&offset, 4, 1, f);     /* image offset replaces the resource id */
+        offset += rd_u32(e + 8);
+    }
+    for (i = 0; i < n; i++) {
+        const uint8_t *e = grp + 6 + 14 * i;
+        HRSRC ir = FindResourceW(m, MAKEINTRESOURCEW(e[12] | e[13] << 8), (LPCWSTR)RT_ICON);
+        if (!ir || SizeofResource(m, ir) != rd_u32(e + 8)) break;
+        fwrite(LockResource(LoadResource(m, ir)), 1, SizeofResource(m, ir), f);
+    }
+    ok = i == n;
+    fclose(f);
+    if (!ok) DeleteFileA(ico_path);
+done:
+    FreeLibrary(m);
+    return ok;
+}
+
+/* Window icons for the shell and host, from the disc's EA.com updater:
+   icons\eacom.ico (update.exe's icon) and icons\easports.ico. Optional. */
+static void extract_icons(Unshield *u, const char *out_root)
+{
+    UnshieldFileGroup *fg = unshield_file_group_find(u, "Update");
+    char dir[MAX_PATH + 8], tmp[MAX_PATH + 32], ico[MAX_PATH + 32];
+    int idx;
+    if (!fg) return;
+    snprintf(dir, sizeof(dir), "%s\\icons", out_root);
+    CreateDirectoryA(dir, NULL);
+    for (idx = fg->first_file; idx <= fg->last_file; idx++) {
+        const char *fname;
+        if (!unshield_file_is_valid(u, idx) || !(fname = unshield_file_name(u, idx))) continue;
+        if (lstrcmpiA(fname, "EA SPORTS.ico") == 0) {
+            snprintf(ico, sizeof(ico), "%s\\easports.ico", dir);
+            unshield_file_save(u, idx, ico);
+        } else if (lstrcmpiA(fname, "update.exe") == 0) {
+            snprintf(tmp, sizeof(tmp), "%s\\update.exe.tmp", dir);
+            snprintf(ico, sizeof(ico), "%s\\eacom.ico", dir);
+            if (unshield_file_save(u, idx, tmp)) pe_icon_to_ico(tmp, ico);
+            DeleteFileA(tmp);
+        }
+    }
 }
 
 static void remove_temp_cabs(const wchar_t *dir)

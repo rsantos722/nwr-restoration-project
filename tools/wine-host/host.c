@@ -1128,6 +1128,7 @@ int main(int argc, char **argv)
     const char *params_path = NULL;
     const char *joy_config_path = NULL;
     const char *title = "NASCAR Web Racing";
+    const char *icon_path = NULL;
     int i;
 
     g_log = fopen("host.log", "w");
@@ -1145,6 +1146,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) width = atoi(argv[++i]);
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) height = atoi(argv[++i]);
         else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) title = argv[++i];
+        else if (strcmp(argv[i], "--icon") == 0 && i + 1 < argc) icon_path = argv[++i];
         else if (argv[i][0] != '-' && !dll_path) dll_path = argv[i];
         else if (argv[i][0] != '-' && !params_path) params_path = argv[i];
     }
@@ -1187,6 +1189,14 @@ int main(int argc, char **argv)
     wc.hCursor = LoadCursorA(NULL, (LPCSTR)IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = kClassName;
+    if (icon_path) {
+        /* Optional; the launcher extracts it from the disc during setup. */
+        wc.hIcon = LoadImageA(NULL, icon_path, IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                              GetSystemMetrics(SM_CYICON), LR_LOADFROMFILE);
+        wc.hIconSm = LoadImageA(NULL, icon_path, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE);
+        LOG("host: icon %s %s\n", icon_path, wc.hIcon ? "loaded" : "not found");
+    }
     if (!RegisterClassExA(&wc)) {
         LOG("host: RegisterClassExA failed %lu\n", (unsigned long)GetLastError());
         return 1;
