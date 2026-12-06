@@ -29,6 +29,7 @@
 #include <wchar.h>
 
 #include "extract.h"
+#include "aboutdlg.h"
 #include "joydlg.h"
 
 #define WM_APP_RACE_DONE (WM_APP + 1)
@@ -141,6 +142,7 @@ static BOOL g_ui_ready, g_racing;
 /* File menu */
 #define IDM_REINSTALL 40001
 #define IDM_EXIT 40002
+#define IDM_ABOUT 40003
 
 static SOCKET g_udp = INVALID_SOCKET, g_tx = INVALID_SOCKET, g_listen = INVALID_SOCKET, g_peer = INVALID_SOCKET;
 static int g_role, g_room_port, g_welcomed;
@@ -1924,6 +1926,7 @@ static void reinstall_game_files(void)
 
 static void on_command(int id, int code)
 {
+    if (id == IDM_ABOUT) { show_about_dialog(g_main, g_inst, g_font, L"" NWR_VERSION); return; }
     if (g_racing) return;
     switch (id) {
     case IDM_REINSTALL: reinstall_game_files(); break;
@@ -2058,6 +2061,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     menu = CreateMenu();
     file_menu = CreatePopupMenu();
     AppendMenuW(file_menu, MF_STRING, IDM_REINSTALL, L"&Reinstall game files...");
+    AppendMenuW(file_menu, MF_STRING, IDM_ABOUT, L"&About...");
     AppendMenuW(file_menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(file_menu, MF_STRING, IDM_EXIT, L"E&xit");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)file_menu, L"&File");
