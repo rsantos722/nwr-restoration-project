@@ -305,6 +305,8 @@ static void load_drivers(void)
         int num;
         if (line[0] == ';' || sscanf(line, " \"%47[^\"]\" \"%7[^\"]\"", name, number) < 1) continue;
         num = atoi(number);
+        /* The roster's placeholder name; the game's results screen calls this car EA SPORTS. */
+        if (!strcmp(name, "Racer X")) strcpy(name, "EA SPORTS");
         g_driver_nums[g_driver_count] = num;
         keys[g_car_count] = num * 2;
         g_car_order[g_car_count++] = g_driver_count;
