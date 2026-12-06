@@ -1084,11 +1084,21 @@ static void install_hooks(HMODULE mod)
 /* Window and message loop                                             */
 /* ------------------------------------------------------------------ */
 static const char *kClassName = "NWR_Wine_Host_Class";
+static DWORD g_launcher_pid;
+
+static void return_foreground_permission(void)
+{
+    /* The launcher waits for this process before activating its window.
+       Grant permission while the game still owns the foreground; otherwise
+       Windows can reject the launcher's SetForegroundWindow on return. */
+    if (g_launcher_pid) AllowSetForegroundWindow(g_launcher_pid);
+}
 
 static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_CLOSE:
+        return_foreground_permission();
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -1131,6 +1141,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--dll") == 0 && i + 1 < argc) dll_path = argv[++i];
         else if (strcmp(argv[i], "--params") == 0 && i + 1 < argc) params_path = argv[++i];
         else if (strcmp(argv[i], "--joy-config") == 0 && i + 1 < argc) joy_config_path = argv[++i];
+        else if (strcmp(argv[i], "--launcher-pid") == 0 && i + 1 < argc) g_launcher_pid = (DWORD)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) width = atoi(argv[++i]);
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) height = atoi(argv[++i]);
         else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) title = argv[++i];
@@ -1266,6 +1277,7 @@ int main(int argc, char **argv)
         DispatchMessageA(&msg);
     }
     LOG("host: message loop ended\n");
+    return_foreground_permission();
     if (g_log) fflush(g_log);
     /* The original control's Release path can wait for its multiplayer
        thread (especially after the peer exits).  This process is a

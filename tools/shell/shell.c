@@ -747,6 +747,8 @@ static void save_settings(void)
 /* ------------------------------------------------------------------ */
 /* launching the race                                                  */
 /* ------------------------------------------------------------------ */
+static void update_ui(void);
+
 static BOOL reg_set(HKEY root, const WCHAR *key, const WCHAR *name, const WCHAR *value)
 {
     HKEY k;
@@ -820,6 +822,7 @@ static BOOL start_race(int mode, const char *hostip)
     PROCESS_INFORMATION pi;
     HANDLE thread;
 
+    if (g_racing) return FALSE;
     save_settings();
     join_path(game_dll, g_unpacked, L"Registered_NASCAR\\NASCARHiQ\\eanascrx.dll");
     /* One folder per mode, so a host and a joiner on the same PC don't collide. */
@@ -833,8 +836,8 @@ static BOOL start_race(int mode, const char *hostip)
     if (!prepare_registry(g_host_exe)) { set_status(L"Could not write the registry settings."); return FALSE; }
 
     _snwprintf(cmd, 4 * MAX_PATH,
-               L"\"%ls\" --dll \"%ls\" --params \"%ls\" --joy-config \"%ls\" --title \"NWR 2000 Restoration\"",
-               g_host_exe, game_dll, params, g_ini);
+               L"\"%ls\" --dll \"%ls\" --params \"%ls\" --joy-config \"%ls\" --launcher-pid %lu --title \"NWR 2000 Restoration\"",
+               g_host_exe, game_dll, params, g_ini, (unsigned long)GetCurrentProcessId());
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
     if (!CreateProcessW(g_host_exe, cmd, NULL, NULL, FALSE, 0, NULL, session, &si, &pi)) {
@@ -845,7 +848,9 @@ static BOOL start_race(int mode, const char *hostip)
     thread = CreateThread(NULL, 0, wait_race, pi.hProcess, 0, NULL);
     if (thread) CloseHandle(thread);
     g_racing = TRUE;
-    EnableWindow(g_main, FALSE);
+    /* Keep the top-level window eligible for activation when the game closes.
+       Only the controls need to be locked while the engine is running. */
+    update_ui();
     set_status(L"Racing. Close the race window to come back here.");
     return TRUE;
 }
@@ -903,14 +908,16 @@ static void update_ui(void)
     BOOL host = g_role == ROLE_HOST, client = g_role == ROLE_CLIENT;
     BOOL anyone_racing = (g_players[0].flags | g_players[1].flags) & PF_INGAME;
     int i;
-    EnableWindow(item(ID_NAME), g_role == ROLE_NONE);
+    for (i = ID_NAME; i <= ID_LEAVE; i++) EnableWindow(item(i), !g_racing);
+    EnableWindow(item(ID_NAME), !g_racing && g_role == ROLE_NONE);
+    EnableWindow(item(ID_INPUT_CFG), !g_racing && combo_sel(ID_INPUT) == 1);
     /* The host's race settings apply to everyone. */
-    for (i = 0; i < COUNT(race_ids); i++) EnableWindow(item(race_ids[i]), !client);
+    for (i = 0; i < COUNT(race_ids); i++) EnableWindow(item(race_ids[i]), !g_racing && !client);
     ShowWindow(item(ID_READY), client && g_room_port >= 0 ? SW_SHOW : SW_HIDE);
-    EnableWindow(item(ID_READY), client && g_welcomed && !anyone_racing);
+    EnableWindow(item(ID_READY), !g_racing && client && g_welcomed && !anyone_racing);
     CheckDlgButton(g_main, ID_READY, (g_players[1].flags & PF_READY) ? BST_CHECKED : BST_UNCHECKED);
     ShowWindow(item(ID_START), host ? SW_SHOW : SW_HIDE);
-    EnableWindow(item(ID_START), host && g_players[1].present && (g_players[1].flags & PF_READY) && !anyone_racing);
+    EnableWindow(item(ID_START), !g_racing && host && g_players[1].present && (g_players[1].flags & PF_READY) && !anyone_racing);
     if (host || client) refresh_players();
 }
 
@@ -1846,7 +1853,9 @@ static void player_settings_changed(void)
 static void race_done(void)
 {
     g_racing = FALSE;
-    EnableWindow(g_main, TRUE);
+    update_ui();
+    /* Foreground activation alone does not restore a minimized launcher. */
+    if (IsIconic(g_main)) ShowWindow(g_main, SW_RESTORE);
     SetForegroundWindow(g_main);
     if (g_role == ROLE_HOST) {
         g_players[0].flags &= ~PF_INGAME;
@@ -1865,6 +1874,7 @@ static void race_done(void)
 /* ------------------------------------------------------------------ */
 static void on_command(int id, int code)
 {
+    if (g_racing) return;
     switch (id) {
     case ID_TRACK: case ID_FIELD:
         if (code == CBN_SELCHANGE) race_settings_changed();
