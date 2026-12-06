@@ -28,6 +28,8 @@ jobs:
             mingw-w64-i686-zlib
 
       - name: Build host.exe and shell.exe
+        env:
+          NWR_VERSION: ${{ github.ref_name }}
         run: |
           CROSS=gcc sh tools/wine-host/build.sh
           CROSS=gcc sh tools/shell/build.sh

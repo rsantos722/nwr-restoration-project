@@ -46,7 +46,11 @@
 #define ROOM_PORT_TRIES 10
 #define RACE_PORT 10000
 #define BEACON "NWRLOBBY1"
-#define PROTO "NWR1"
+#define PROTO "NWR2"
+/* Set by build.sh (the release tag, or git describe). Joiners must match the host. */
+#ifndef NWR_VERSION
+#define NWR_VERSION "dev"
+#endif
 #define GAME_TTL_MS 4000
 /* The joiner's engine must start after the host's is listening. */
 #define JOIN_DELAY_MS 5000
@@ -85,6 +89,21 @@ static const WCHAR *kScreenShort[] = {L"320x240", L"480x320", L"640x480"};
 static const Choice kInput[] = {{L"Keyboard", "0"}, {L"Joystick / Wheel", "1"}};
 #define COUNT(a) (int)(sizeof(a) / sizeof((a)[0]))
 
+/* Paint schemes that ship in data\ but were never on the roster. A player
+   who picks one takes the roster slot of car number `borrows` for that race. */
+typedef struct ExtraCar {
+    const char *name, *number, *src, *skin, *model;
+    int borrows;
+    const WCHAR *label;
+} ExtraCar;
+static const ExtraCar kExtraCars[] = {
+    {"Johnny Benson", "26", "test.jpg", "26_cheer.jpg", "TAURUS", 122, L"#26 Johnny Benson"},
+    {"Mark Martin", "06", "valvolin.jpg", "06_valv2.jpg", "TAURUS", 6, L"#6 Mark Martin (1999)"},
+};
+/* Car ids: 0.. are roster lines (the engine's DRIVERID); EXTRA_CAR + i is kExtraCars[i]. */
+#define EXTRA_CAR 100
+#define MAX_CARS (MAX_DRIVERS + COUNT(kExtraCars))
+
 /* Icons from the original MatchMaker skin, in image-list order. */
 enum { IMG_STAGING, IMG_ACTIVE, IMG_SYSOP, IMG_READY, IMG_INGAME };
 static const WCHAR *kIconFiles[] = {
@@ -112,8 +131,11 @@ static HFONT g_font;
 static WCHAR g_host_exe[MAX_PATH], g_unpacked[MAX_PATH], g_data_dir[MAX_PATH], g_ini[MAX_PATH];
 static BOOL g_debug;
 static WCHAR g_drivers[MAX_DRIVERS][64];
-static int g_driver_order[MAX_DRIVERS];
+static int g_driver_nums[MAX_DRIVERS];
 static int g_driver_count;
+static int g_extra_slot[COUNT(kExtraCars)]; /* roster slot each borrows; -1 if unavailable */
+static int g_car_order[MAX_CARS];           /* car ids in combo-box order */
+static int g_car_count;
 static BOOL g_ui_ready, g_racing;
 
 static SOCKET g_udp = INVALID_SOCKET, g_tx = INVALID_SOCKET, g_listen = INVALID_SOCKET, g_peer = INVALID_SOCKET;
@@ -258,15 +280,24 @@ static void ini_put_int(const WCHAR *key, int v)
     WritePrivateProfileStringW(L"shell", key, buf, g_ini);
 }
 
+static void data_path(WCHAR *out, const char *rel)
+{
+    WCHAR w[MAX_PATH];
+    _snwprintf(w, MAX_PATH, L"NASCAR\\NASCARHiQ\\data\\%hs", rel);
+    w[MAX_PATH - 1] = 0;
+    join_path(out, g_unpacked, w);
+}
+
 /* Reads "Name" "Number" ... lines from data/drivers.txt; DRIVERID is the
-   0-based line index, while g_driver_order sorts the combo box by car number. */
+   0-based line index. The combo box lists them by car number, each unused
+   paint right after the stock car it shares a number with (or would sit by). */
 static void load_drivers(void)
 {
     WCHAR path[MAX_PATH];
     char line[512];
-    int nums[MAX_DRIVERS], i, j;
+    int keys[MAX_CARS], i, j;
     FILE *f;
-    join_path(path, g_unpacked, L"NASCAR\\NASCARHiQ\\data\\drivers.txt");
+    data_path(path, "drivers.txt");
     f = _wfopen(path, L"r");
     if (!f) return;
     while (g_driver_count < MAX_DRIVERS && fgets(line, sizeof(line), f)) {
@@ -274,33 +305,210 @@ static void load_drivers(void)
         int num;
         if (line[0] == ';' || sscanf(line, " \"%47[^\"]\" \"%7[^\"]\"", name, number) < 1) continue;
         num = atoi(number);
-        nums[g_driver_count] = num;
-        g_driver_order[g_driver_count] = g_driver_count;
+        g_driver_nums[g_driver_count] = num;
+        keys[g_car_count] = num * 2;
+        g_car_order[g_car_count++] = g_driver_count;
         _snwprintf(g_drivers[g_driver_count], 64, L"#%d %hs", num, name);
         g_driver_count++;
     }
     fclose(f);
-    for (i = 1; i < g_driver_count; i++) {
-        int id = g_driver_order[i];
-        for (j = i - 1; j >= 0 && nums[g_driver_order[j]] > nums[id]; j--)
-            g_driver_order[j + 1] = g_driver_order[j];
-        g_driver_order[j + 1] = id;
+    for (i = 0; i < COUNT(kExtraCars); i++) {
+        g_extra_slot[i] = -1;
+        for (j = 0; j < g_driver_count; j++)
+            if (g_driver_nums[j] == kExtraCars[i].borrows) g_extra_slot[i] = j;
+        data_path(path, kExtraCars[i].src);
+        if (g_extra_slot[i] < 0 || GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+            g_extra_slot[i] = -1;
+            continue;
+        }
+        keys[g_car_count] = atoi(kExtraCars[i].number) * 2 + 1;
+        g_car_order[g_car_count++] = EXTRA_CAR + i;
+    }
+    for (i = 1; i < g_car_count; i++) {
+        int id = g_car_order[i], key = keys[i];
+        for (j = i - 1; j >= 0 && keys[j] > key; j--) {
+            g_car_order[j + 1] = g_car_order[j];
+            keys[j + 1] = keys[j];
+        }
+        g_car_order[j + 1] = id;
+        keys[j + 1] = key;
     }
 }
 
-static int driver_combo_index(int id)
+static const ExtraCar *extra_car(int car)
+{
+    int i = car - EXTRA_CAR;
+    return i >= 0 && i < COUNT(kExtraCars) && g_extra_slot[i] >= 0 ? &kExtraCars[i] : NULL;
+}
+
+/* The roster slot (DRIVERID) a car races in. */
+static int car_slot(int car)
+{
+    if (extra_car(car)) return g_extra_slot[car - EXTRA_CAR];
+    return car >= 0 && car < g_driver_count ? car : 0;
+}
+
+static const WCHAR *car_label(int car)
+{
+    const ExtraCar *x = extra_car(car);
+    if (x) return x->label;
+    return car >= 0 && car < g_driver_count ? g_drivers[car] : L"?";
+}
+
+/* Two different cars that need the same roster slot can't race together. */
+static BOOL cars_clash(int a, int b)
+{
+    return a != b && car_slot(a) == car_slot(b);
+}
+
+static int car_combo_index(int car)
 {
     int i;
-    for (i = 0; i < g_driver_count; i++)
-        if (g_driver_order[i] == id) return i;
+    for (i = 0; i < g_car_count; i++)
+        if (g_car_order[i] == car) return i;
     return 0;
 }
 
-static int selected_driver_id(void)
+static int selected_car(void)
 {
     int sel = combo_sel(ID_DRIVER);
-    if (sel < 0 || sel >= g_driver_count) return 0;
-    return g_driver_order[sel];
+    if (sel < 0 || sel >= g_car_count) return 0;
+    return g_car_order[sel];
+}
+
+/* ------------------------------------------------------------------ */
+/* roster: drivers.bin                                                 */
+/* ------------------------------------------------------------------ */
+/* drivers.bin is drivers.txt scrambled (see tools/decode_scrambled.py): an
+   8-byte header {u32 words, u32 tail}, the tail bytes, the words, then the
+   tail bytes again; each word/byte is rotated right by one bit. */
+static DWORD rotl32(DWORD w) { return (w << 1) | (w >> 31); }
+static DWORD rotr32(DWORD w) { return (w >> 1) | (w << 31); }
+static BYTE rotl8(BYTE b) { return (BYTE)((b << 1) | (b >> 7)); }
+static BYTE rotr8(BYTE b) { return (BYTE)((b >> 1) | (b << 7)); }
+
+/* Rewrites roster entry `slot` of the decoded text as `car`, keeping the
+   ratings. The text ends in NUL padding, which absorbs the length change so
+   the file keeps its size. */
+static BOOL patch_roster_line(char *text, int len, int slot, const ExtraCar *car)
+{
+    char *line = text, *end, *rest, model[16], repl[256];
+    int n = -1, q, generic, off = 0, k, content = (int)strlen(text);
+    for (;;) {
+        if (*line == '"' && ++n == slot) break;
+        line = strchr(line, '\n');
+        if (!line) return FALSE;
+        line++;
+    }
+    end = strchr(line, '\n');
+    if (!end) end = text + content;
+    if (end > line && end[-1] == '\r') end--;
+    for (rest = line, q = 0; q < 6; q++) { /* past "name" "number" "skin" */
+        rest = memchr(rest, '"', end - rest);
+        if (!rest) return FALSE;
+        rest++;
+    }
+    if (sscanf(rest, "%d %15s%n", &generic, model, &off) < 2 || rest + off > end) return FALSE;
+    /* generic 0: the engine shows the roster name, not DRIVERNAME. */
+    k = _snprintf(repl, sizeof(repl), "\"%s\"\t\"%s\"\t\"%s\"\t0\t%s%.*s", car->name, car->number,
+                  car->skin, car->model, (int)(end - (rest + off)), rest + off);
+    if (k < 0 || k >= (int)sizeof(repl)) return FALSE;
+    if (content - (int)(end - line) + k >= len) return FALSE; /* keep at least one NUL */
+    memmove(line + k, end, content - (int)(end - text));
+    memcpy(line, repl, k);
+    content = content - (int)(end - line) + k;
+    memset(text + content, 0, len - content);
+    return TRUE;
+}
+
+/* The engine reads drivers.bin at startup. Races with an unused paint get a
+   copy of the original roster with those cars written over the slots they
+   borrow; every other race gets the original back. */
+static BOOL write_roster(const int *cars, int ncars)
+{
+    WCHAR bin[MAX_PATH], orig[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
+    BYTE *raw = NULL;
+    char *text = NULL;
+    DWORD words, tail;
+    long size;
+    int i, len, extras = 0;
+    BOOL ok = FALSE;
+    FILE *f;
+
+    data_path(bin, "drivers.bin");
+    data_path(orig, "drivers.orig.bin");
+    if (GetFileAttributesW(orig) == INVALID_FILE_ATTRIBUTES && !CopyFileW(bin, orig, TRUE)) return FALSE;
+    for (i = 0; i < ncars; i++)
+        if (extra_car(cars[i])) extras++;
+    if (!extras) return CopyFileW(orig, bin, FALSE);
+
+    f = _wfopen(orig, L"rb");
+    if (!f) return FALSE;
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size >= 8 && (raw = malloc(size)) && fread(raw, 1, size, f) != (size_t)size) size = 0;
+    fclose(f);
+    if (!raw || size < 8) goto done;
+    memcpy(&words, raw, 4);
+    memcpy(&tail, raw + 4, 4);
+    if (words > 0x10000 || tail > 3 || 8 + tail + words * 4 > (DWORD)size) goto done;
+    len = (int)(words * 4 + tail);
+    if (!(text = malloc(len + 1))) goto done;
+    for (i = 0; i < (int)words; i++) {
+        DWORD w;
+        memcpy(&w, raw + 8 + tail + i * 4, 4);
+        w = rotl32(w);
+        memcpy(text + i * 4, &w, 4);
+    }
+    for (i = 0; i < (int)tail; i++) text[words * 4 + i] = (char)rotl8(raw[8 + i]);
+    text[len] = 0;
+
+    for (i = 0; i < ncars; i++) {
+        const ExtraCar *x = extra_car(cars[i]);
+        char rel[64];
+        if (!x) continue;
+        if (!patch_roster_line(text, len, g_extra_slot[cars[i] - EXTRA_CAR], x)) goto done;
+        data_path(src, x->src);
+        _snprintf(rel, sizeof(rel), "carskins\\%s", x->skin);
+        data_path(dst, rel);
+        if (!CopyFileW(src, dst, FALSE)) goto done;
+    }
+
+    for (i = 0; i < (int)words; i++) {
+        DWORD w;
+        memcpy(&w, text + i * 4, 4);
+        w = rotr32(w);
+        memcpy(raw + 8 + tail + i * 4, &w, 4);
+    }
+    for (i = 0; i < (int)tail; i++) {
+        BYTE b = rotr8((BYTE)text[words * 4 + i]);
+        raw[8 + i] = b;
+        if (8 + 2 * tail + words * 4 <= (DWORD)size) raw[8 + tail + words * 4 + i] = b;
+    }
+    f = _wfopen(bin, L"wb");
+    if (!f) goto done;
+    ok = fwrite(raw, 1, size, f) == (size_t)size;
+    if (fclose(f) != 0) ok = FALSE;
+done:
+    free(text);
+    free(raw);
+    return ok;
+}
+
+/* Every car in this race: just ours solo, both players' online. Both
+   launchers build the same roster, since each engine draws the other
+   player's car from its own copy. */
+static BOOL prepare_roster(int mode)
+{
+    int cars[2], n = 0, i;
+    if (mode == MODE_SINGLE) {
+        cars[n++] = selected_car();
+    } else {
+        for (i = 0; i < 2; i++)
+            if (g_players[i].present) cars[n++] = g_players[i].driver;
+    }
+    return write_roster(cars, n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -430,7 +638,7 @@ static void create_controls(HIMAGELIST icons)
     static const WCHAR *player_cols[] = {L"Driver", L"Status", L"Car", L"Draw Dist.", L"Screen"};
     static const int player_widths[] = {90, 64, 150, 62, 64};
     WCHAR buf[64];
-    Choice fields[16], drivers[MAX_DRIVERS];
+    Choice fields[16], cars[MAX_CARS];
     WCHAR field_labels[16][4];
     int i, y;
     const int rx = 416, rw = 440;
@@ -463,8 +671,8 @@ static void create_controls(HIMAGELIST icons)
 
     y = 200;
     add(WC_BUTTONW, L"Player settings", BS_GROUPBOX, 8, y, 392, 172, -1);
-    for (i = 0; i < g_driver_count; i++) { drivers[i].label = g_drivers[g_driver_order[i]]; drivers[i].value = NULL; }
-    add_combo(L"Driver:", y + 22, ID_DRIVER, drivers, g_driver_count, driver_combo_index(ini_int(L"driver", 0)));
+    for (i = 0; i < g_car_count; i++) { cars[i].label = car_label(g_car_order[i]); cars[i].value = NULL; }
+    add_combo(L"Driver:", y + 22, ID_DRIVER, cars, g_car_count, car_combo_index(ini_int(L"driver", 0)));
     add_combo(L"Damage:", y + 52, ID_DAMAGE, kDamage, COUNT(kDamage), ini_int(L"damage", 1));
     add_combo(L"Draw distance:", y + 82, ID_DRAWDIST, kDrawDist, COUNT(kDrawDist), ini_int(L"drawdist", 1));
     add_combo(L"Screen size:", y + 112, ID_SCREEN, kScreen, COUNT(kScreen), ini_int(L"screen", 2));
@@ -527,7 +735,7 @@ static void save_settings(void)
         ini_put_int(L"field", combo_sel(ID_FIELD) + 1);
         ini_put_int(L"qualify", checked(ID_QUALIFY));
     }
-    ini_put_int(L"driver", selected_driver_id());
+    ini_put_int(L"driver", selected_car());
     ini_put_int(L"damage", combo_sel(ID_DAMAGE));
     ini_put_int(L"drawdist", combo_sel(ID_DRAWDIST));
     ini_put_int(L"screen", combo_sel(ID_SCREEN));
@@ -575,7 +783,7 @@ static BOOL write_params(const WCHAR *path, int mode, const char *hostip)
     if (!f) return FALSE;
     fprintf(f, "%s\n", kScreen[combo_sel(ID_SCREEN)].value);
     fprintf(f, "TRACKNAME=%s\n", kTracks[combo_sel(ID_TRACK)].value);
-    fprintf(f, "DRIVERID=%d\nDRIVERNAME=%s\n", selected_driver_id(), name);
+    fprintf(f, "DRIVERID=%d\nDRIVERNAME=%s\n", car_slot(selected_car()), name);
     fprintf(f, "NUMLAPS=%d\nFIELDSIZE=%d\n", laps, combo_sel(ID_FIELD) + 1);
     fprintf(f, "DAMAGE=%s\nDRAWDIST=%s\nINPUT=%s\n", kDamage[combo_sel(ID_DAMAGE)].value,
             kDrawDist[combo_sel(ID_DRAWDIST)].value, kInput[combo_sel(ID_INPUT)].value);
@@ -619,6 +827,7 @@ static BOOL start_race(int mode, const char *hostip)
     if (GetFileAttributesW(game_dll) == INVALID_FILE_ATTRIBUTES) { set_status(L"Missing extracted game files."); return FALSE; }
     SHCreateDirectoryExW(NULL, session, NULL);
     if (!write_params(params, mode, hostip)) { set_status(L"Cannot write params.txt."); return FALSE; }
+    if (!prepare_roster(mode)) { set_status(L"Could not write the driver roster (data\\drivers.bin)."); return FALSE; }
     if (!prepare_registry(g_host_exe)) { set_status(L"Could not write the registry settings."); return FALSE; }
 
     _snwprintf(cmd, 4 * MAX_PATH,
@@ -646,7 +855,7 @@ static void local_player(Player *p, int flags)
 {
     GetDlgItemTextW(g_main, ID_NAME, p->name, 32);
     sanitize(p->name);
-    p->driver = selected_driver_id();
+    p->driver = selected_car();
     p->drawdist = combo_sel(ID_DRAWDIST);
     p->screen = combo_sel(ID_SCREEN);
     p->flags = flags;
@@ -679,7 +888,7 @@ static void refresh_players(void)
         else { img = I_IMAGENONE; status = L"Not ready"; }
         lv_insert(lv, row, p->name, img, i);
         lv_set(lv, row, 1, status);
-        lv_set(lv, row, 2, p->driver >= 0 && p->driver < g_driver_count ? g_drivers[p->driver] : L"?");
+        lv_set(lv, row, 2, car_label(p->driver));
         lv_set(lv, row, 3, kDrawDist[clampi(p->drawdist, 0, COUNT(kDrawDist) - 1)].label);
         lv_set(lv, row, 4, kScreenShort[clampi(p->screen, 0, COUNT(kScreenShort) - 1)]);
         row++;
@@ -1412,7 +1621,11 @@ static void host_line(char **f, int nf)
     if (strcmp(f[0], "HELLO") == 0 && nf >= 6) {
         WCHAR room[64];
         char u[192];
-        if (strcmp(f[1], PROTO) != 0) { send_line("BYE\tversion"); close_socket(&g_peer); return; }
+        if (strcmp(f[1], PROTO) != 0 || nf < 7 || strcmp(f[6], NWR_VERSION) != 0) {
+            send_line("BYE\tversion\t%s", NWR_VERSION);
+            close_socket(&g_peer);
+            return;
+        }
         from_utf8(f[2], p->name, 32);
         p->driver = atoi(f[3]);
         p->drawdist = atoi(f[4]);
@@ -1492,8 +1705,16 @@ static void client_line(char **f, int nf)
     } else if (strcmp(f[0], "FULL") == 0) {
         leave_room(L"That game is full.");
     } else if (strcmp(f[0], "BYE") == 0) {
-        leave_room(nf >= 2 && strcmp(f[1], "version") == 0 ? L"That host runs a different shell version."
-                                                           : L"The host closed the game.");
+        WCHAR msg[160], theirs[48];
+        if (nf >= 2 && strcmp(f[1], "version") == 0) {
+            from_utf8(nf >= 3 ? f[2] : "an older version", theirs, 48);
+            _snwprintf(msg, 160, L"Version mismatch: the host runs %ls, you run %hs. Both players need the same release.",
+                       theirs, NWR_VERSION);
+            msg[159] = 0;
+            leave_room(msg);
+        } else {
+            leave_room(L"The host closed the game.");
+        }
     }
 }
 
@@ -1537,7 +1758,7 @@ static void peer_event(SOCKET s, int event, int error)
         local_player(&me, 0);
         lstrcpynW(w, me.name, 32);
         to_utf8(w, name, sizeof(name));
-        send_line("HELLO\t%s\t%s\t%d\t%d\t%d", PROTO, name, me.driver, me.drawdist, me.screen);
+        send_line("HELLO\t%s\t%s\t%d\t%d\t%d\t%s", PROTO, name, me.driver, me.drawdist, me.screen, NWR_VERSION);
     } else if (event == FD_READ) {
         read_peer();
     } else if (event == FD_CLOSE) {
@@ -1582,6 +1803,14 @@ static void send_chat(void)
 static void host_start(void)
 {
     if (!g_players[1].present || !(g_players[1].flags & PF_READY)) return;
+    if (cars_clash(g_players[0].driver, g_players[1].driver)) {
+        WCHAR msg[200];
+        _snwprintf(msg, 200, L"%ls and %ls share a roster slot, so they can't race together. One driver needs to pick another car.",
+                   car_label(g_players[0].driver), car_label(g_players[1].driver));
+        msg[199] = 0;
+        host_system(msg);
+        return;
+    }
     send_line("START");
     g_players[1].flags &= ~PF_READY;
     if (start_race(MODE_HOST, NULL)) g_players[0].flags |= PF_INGAME;
@@ -1608,7 +1837,7 @@ static void player_settings_changed(void)
         local_player(&g_players[0], g_players[0].flags);
         host_send_players();
     } else if (g_role == ROLE_CLIENT && g_welcomed) {
-        send_line("PLAYER\t%d\t%d\t%d", selected_driver_id(), combo_sel(ID_DRAWDIST), combo_sel(ID_SCREEN));
+        send_line("PLAYER\t%d\t%d\t%d", selected_car(), combo_sel(ID_DRAWDIST), combo_sel(ID_SCREEN));
     }
 }
 
@@ -1762,7 +1991,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     wc.lpszClassName = L"NWRShell";
     RegisterClassW(&wc);
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    g_main = CreateWindowW(L"NWRShell", L"NWR 2000 Restoration", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+    g_main = CreateWindowW(L"NWRShell", L"NWR 2000 Restoration " NWR_VERSION, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                            CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
                            NULL, NULL, inst, NULL);
     create_controls(load_icons());
