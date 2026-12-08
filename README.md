@@ -2,7 +2,7 @@
 
 Native preservation project for **NASCAR Web Racing (2000 version)** distributed on the 2001 EA Sports Online Demo Disc.
 
-The unmodified original game engine runs natively on modern Windows (as well as Wine). The game supports solo or two player races over LAN or internet with AI opponents (max field size of 16). This project provides a minimal launcher that replaces the lost online functionality the game needs to run.
+The unmodified original game engine runs natively on modern Windows (as well as Wine). The game supports solo or two player races over LAN or internet with AI opponents (max field size of 16). This project provides a minimal launcher that replaces the lost online functionality the game needs to run. I have not added any additional features to the game that were not already included apart from the two unused car skins, all the launcher does is wire up the ability to actually launch it.
 
 No original game files are included in this repository or in releases. You must provide the EA Sports Online Demo Disc image, which the launcher will extract (`CRC:555f4693` / `MD5:a9732b61a5f86562d0c7a2440bd725b7`).
 
